@@ -1,0 +1,393 @@
+package model
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+)
+
+// IsMattPocockProject reports whether dir contains any Matt Pocock skills signal.
+// Strictly read-only.
+func IsMattPocockProject(dir string) bool {
+	if isFile(filepath.Join(dir, "docs", "agents", "issue-tracker.md")) {
+		return true
+	}
+	if isDir(filepath.Join(dir, ".scratch")) {
+		return true
+	}
+	if hasMattSkillsLock(filepath.Join(dir, "skills-lock.json")) {
+		return true
+	}
+	return false
+}
+
+// DiscoverProjects scans direct child directories of parentDir for Matt Pocock projects.
+// Strictly read-only.
+func DiscoverProjects(parentDir string) ([]string, error) {
+	absParent, err := filepath.Abs(parentDir)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := os.ReadDir(absParent)
+	if err != nil {
+		return nil, err
+	}
+	var found []string
+	if IsMattPocockProject(absParent) {
+		found = append(found, absParent)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		candidate := filepath.Join(absParent, entry.Name())
+		if IsMattPocockProject(candidate) {
+			found = append(found, candidate)
+		}
+	}
+	sort.Strings(found)
+	return found, nil
+}
+
+// LoadProject loads a Project snapshot strictly read-only from rootDir.
+func LoadProject(rootDir string) Project {
+	absRoot, err := filepath.Abs(rootDir)
+	if err != nil {
+		absRoot = filepath.Clean(rootDir)
+	}
+	p := Project{
+		Name:         filepath.Base(absRoot),
+		Root:         absRoot,
+		Tracker:      TrackerUnconfigured,
+		TriageLabels: ParseTriageLabels(""),
+	}
+	info, err := os.Stat(absRoot)
+	if err != nil || !info.IsDir() {
+		p.Missing = true
+		return p
+	}
+
+	scratchDir := filepath.Join(absRoot, ".scratch")
+	hasScratch := isDir(scratchDir)
+
+	if data, err := os.ReadFile(filepath.Join(absRoot, "docs", "agents", "issue-tracker.md")); err == nil {
+		p.Tracker = ParseTrackerKind(string(data), hasScratch)
+	} else if hasScratch {
+		p.Tracker = TrackerLocalMarkdown
+	}
+
+	if data, err := os.ReadFile(filepath.Join(absRoot, "docs", "agents", "triage-labels.md")); err == nil {
+		p.TriageLabels = ParseTriageLabels(string(data))
+	}
+
+	if hasScratch {
+		p.Efforts = loadEfforts(absRoot, scratchDir, p.TriageLabels)
+	}
+
+	p.Glossaries, p.ADRs = loadDomainDocs(absRoot)
+
+	for _, eff := range p.Efforts {
+		p.Stats.Total += eff.Stats.Total
+		p.Stats.Frontier += eff.Stats.Frontier
+		p.Stats.Blocked += eff.Stats.Blocked
+		p.Stats.InProgress += eff.Stats.InProgress
+		p.Stats.Resolved += eff.Stats.Resolved
+	}
+
+	p.Signature = DirSignature(absRoot)
+	return p
+}
+
+// DirSignature computes a lightweight, read-only signature over only the Matt Pocock
+// metadata/scratch/docs files so periodic polling never walks source trees.
+func DirSignature(rootDir string) string {
+	h := sha256.New()
+	record := func(path string) {
+		info, err := os.Stat(path)
+		if err != nil {
+			return
+		}
+		rel, _ := filepath.Rel(rootDir, path)
+		fmt.Fprintf(h, "%s|%d|%d\n", rel, info.Size(), info.ModTime().UnixNano())
+	}
+
+	record(filepath.Join(rootDir, "GLOSSARY.md"))
+	record(filepath.Join(rootDir, "GLOSSARY-MAP.md"))
+	record(filepath.Join(rootDir, "docs", "agents", "issue-tracker.md"))
+	record(filepath.Join(rootDir, "docs", "agents", "triage-labels.md"))
+	record(filepath.Join(rootDir, "docs", "agents", "domain.md"))
+
+	recordDirMD := func(dir string) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
+				continue
+			}
+			record(filepath.Join(dir, e.Name()))
+		}
+	}
+
+	recordDirMD(filepath.Join(rootDir, "docs", "adr"))
+
+	// Multi-context glossaries & ADRs referenced from GLOSSARY-MAP.md.
+	if data, err := os.ReadFile(filepath.Join(rootDir, "GLOSSARY-MAP.md")); err == nil {
+		for _, link := range parseGlossaryMapLinks(rootDir, string(data)) {
+			record(link.path)
+			recordDirMD(filepath.Join(filepath.Dir(link.path), "docs", "adr"))
+		}
+	}
+
+	// .scratch/<effort>/{map.md, spec.md, issues/*.md}
+	if entries, err := os.ReadDir(filepath.Join(rootDir, ".scratch")); err == nil {
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			effDir := filepath.Join(rootDir, ".scratch", e.Name())
+			record(filepath.Join(effDir, "map.md"))
+			record(filepath.Join(effDir, "spec.md"))
+			recordDirMD(filepath.Join(effDir, "issues"))
+		}
+	}
+
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func loadEfforts(projectRoot, scratchDir string, triageMap map[string]string) []Effort {
+	entries, err := os.ReadDir(scratchDir)
+	if err != nil {
+		return nil
+	}
+	var efforts []Effort
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		effDir := filepath.Join(scratchDir, entry.Name())
+		issuesDir := filepath.Join(effDir, "issues")
+		mapDoc := loadSingleDoc(projectRoot, filepath.Join(effDir, "map.md"), "")
+		specDoc := loadSingleDoc(projectRoot, filepath.Join(effDir, "spec.md"), "")
+		tickets := loadTickets(issuesDir, triageMap)
+
+		if len(tickets) == 0 && mapDoc == nil && specDoc == nil {
+			continue
+		}
+		eff := Effort{
+			Slug:    entry.Name(),
+			Dir:     effDir,
+			MapDoc:  mapDoc,
+			SpecDoc: specDoc,
+			Tickets: tickets,
+		}
+		ResolveEffortGraph(&eff)
+		efforts = append(efforts, eff)
+	}
+	sort.Slice(efforts, func(i, j int) bool {
+		return efforts[i].Slug < efforts[j].Slug
+	})
+	return efforts
+}
+
+func loadTickets(issuesDir string, triageMap map[string]string) []Ticket {
+	entries, err := os.ReadDir(issuesDir)
+	if err != nil {
+		return nil
+	}
+	var tickets []Ticket
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".md") {
+			continue
+		}
+		fullPath := filepath.Join(issuesDir, entry.Name())
+		data, err := os.ReadFile(fullPath)
+		if err != nil {
+			continue
+		}
+		tickets = append(tickets, ParseTicket(fullPath, string(data), triageMap))
+	}
+	return tickets
+}
+
+type glossaryMapEntry struct {
+	context string
+	path    string
+}
+
+func loadDomainDocs(projectRoot string) (glossaries []DomainDoc, adrs []DomainDoc) {
+	seenGlossary := make(map[string]struct{})
+	seenADR := make(map[string]struct{})
+
+	addGlossary := func(doc *DomainDoc) {
+		if doc == nil {
+			return
+		}
+		if _, ok := seenGlossary[doc.Path]; ok {
+			return
+		}
+		seenGlossary[doc.Path] = struct{}{}
+		glossaries = append(glossaries, *doc)
+	}
+	addADRDir := func(dir, ctx string) {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return
+		}
+		var names []string
+		for _, e := range entries {
+			if !e.IsDir() && strings.HasSuffix(strings.ToLower(e.Name()), ".md") {
+				names = append(names, e.Name())
+			}
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			full := filepath.Join(dir, name)
+			if _, ok := seenADR[full]; ok {
+				continue
+			}
+			if doc := loadSingleDoc(projectRoot, full, ctx); doc != nil {
+				seenADR[full] = struct{}{}
+				adrs = append(adrs, *doc)
+			}
+		}
+	}
+
+	// Root ADRs always load first.
+	addADRDir(filepath.Join(projectRoot, "docs", "adr"), "")
+
+	// Multi-context GLOSSARY-MAP.md or single-context GLOSSARY.md.
+	mapPath := filepath.Join(projectRoot, "GLOSSARY-MAP.md")
+	if mapDoc := loadSingleDoc(projectRoot, mapPath, ""); mapDoc != nil {
+		addGlossary(mapDoc)
+		for _, entry := range parseGlossaryMapLinks(projectRoot, mapDoc.Content) {
+			addGlossary(loadSingleDoc(projectRoot, entry.path, entry.context))
+			addADRDir(filepath.Join(filepath.Dir(entry.path), "docs", "adr"), entry.context)
+		}
+	}
+	if rootGlossary := loadSingleDoc(projectRoot, filepath.Join(projectRoot, "GLOSSARY.md"), ""); rootGlossary != nil {
+		addGlossary(rootGlossary)
+	}
+
+	return glossaries, adrs
+}
+
+func parseGlossaryMapLinks(projectRoot, content string) []glossaryMapEntry {
+	var out []glossaryMapEntry
+	for _, m := range reMDLink.FindAllStringSubmatch(content, -1) {
+		label := strings.TrimSpace(m[1])
+		target := strings.TrimSpace(m[2])
+		if target == "" || strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
+			continue
+		}
+		if idx := strings.IndexByte(target, '#'); idx >= 0 {
+			target = target[:idx]
+		}
+		abs := filepath.Clean(filepath.Join(projectRoot, filepath.FromSlash(target)))
+		if !isWithinRoot(projectRoot, abs) || !strings.HasSuffix(strings.ToLower(abs), ".md") {
+			continue
+		}
+		out = append(out, glossaryMapEntry{context: label, path: abs})
+	}
+	return out
+}
+
+func loadSingleDoc(projectRoot, fullPath, ctx string) *DomainDoc {
+	data, err := os.ReadFile(fullPath)
+	if err != nil {
+		return nil
+	}
+	content := string(data)
+	rel, err := filepath.Rel(projectRoot, fullPath)
+	if err != nil {
+		rel = filepath.Base(fullPath)
+	}
+	rel = filepath.ToSlash(rel)
+	return &DomainDoc{
+		ID:      rel,
+		Title:   ExtractDocTitle(fullPath, content),
+		Context: ctx,
+		Path:    fullPath,
+		RelPath: rel,
+		Content: content,
+	}
+}
+
+// ReadLocalDoc reads an arbitrary Markdown file strictly inside projectRoot (read-only).
+func ReadLocalDoc(projectRoot, baseFile, linkTarget string) (*DomainDoc, bool) {
+	target := strings.TrimSpace(linkTarget)
+	if target == "" || strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") || strings.HasPrefix(target, "mailto:") {
+		return nil, false
+	}
+	if idx := strings.IndexByte(target, '#'); idx >= 0 {
+		target = target[:idx]
+	}
+	if target == "" || !strings.HasSuffix(strings.ToLower(target), ".md") {
+		return nil, false
+	}
+	baseDir := projectRoot
+	if baseFile != "" {
+		baseDir = filepath.Dir(baseFile)
+	}
+	abs := filepath.Clean(filepath.Join(baseDir, filepath.FromSlash(target)))
+	if !isWithinRoot(projectRoot, abs) {
+		return nil, false
+	}
+	doc := loadSingleDoc(projectRoot, abs, "")
+	return doc, doc != nil
+}
+
+func isWithinRoot(root, candidate string) bool {
+	rel, err := filepath.Rel(root, candidate)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+func hasMattSkillsLock(path string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	var lock struct {
+		Skills map[string]struct {
+			Source string `json:"source"`
+		} `json:"skills"`
+	}
+	if err := json.Unmarshal(data, &lock); err != nil {
+		return false
+	}
+	for _, s := range lock.Skills {
+		if strings.Contains(strings.ToLower(s.Source), "mattpocock/skills") {
+			return true
+		}
+	}
+	return false
+}
+
+func isFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+func isDir(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}
+
+// ProjectContainsPath checks if candidate equals any path in paths.
+func ProjectContainsPath(paths []string, candidate string) bool {
+	clean, err := filepath.Abs(candidate)
+	if err != nil {
+		clean = filepath.Clean(candidate)
+	}
+	return slices.Contains(paths, clean)
+}

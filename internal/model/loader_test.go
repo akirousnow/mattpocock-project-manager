@@ -1,0 +1,169 @@
+package model
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+)
+
+func TestParseTicketFormatsAndGraph(t *testing.T) {
+	triage := ParseTriageLabels(`
+| Label in mattpocock/skills | Label in our tracker | Meaning |
+| -------------------------- | -------------------- | ------- |
+| ` + "`ready-for-agent`" + ` | ` + "`bot:ready`" + ` | Ready |
+| ` + "`wontfix`" + ` | ` + "`closed:wontfix`" + ` | Skip |
+`)
+
+	t1 := ParseTicket("/repo/.scratch/e/issues/01-research.md", `# Research API
+
+Type: research
+Status: resolved
+
+## Question
+Check API.
+`, triage)
+	if t1.Number != 1 || t1.Kind != TicketDecision || t1.Type != "research" || t1.CanonicalStatus != "resolved" {
+		t.Fatalf("unexpected t1: %+v", t1)
+	}
+
+	t2 := ParseTicket("/repo/.scratch/e/issues/02-build-ui.md", `# 02: Build UI
+
+**What to build:** Show tickets.
+
+**Blocked by:** [01 Research](01-research.md)
+
+**Status:** bot:ready
+
+- [x] Step 1
+- [ ] Step 2
+`+"```markdown\n- [ ] Not a checklist item inside code fence\n```"+`
+`, triage)
+	if t2.Title != "Build UI" {
+		t.Fatalf("expected stripped title 'Build UI', got %q", t2.Title)
+	}
+	if t2.CanonicalStatus != "ready-for-agent" {
+		t.Fatalf("expected custom triage label mapped to ready-for-agent, got %q", t2.CanonicalStatus)
+	}
+	if !reflect.DeepEqual(t2.BlockerNums, []int{1}) {
+		t.Fatalf("expected blocker [1], got %v", t2.BlockerNums)
+	}
+	if t2.ChecklistDone != 1 || t2.ChecklistTotal != 2 {
+		t.Fatalf("expected checklist 1/2, got %d/%d", t2.ChecklistDone, t2.ChecklistTotal)
+	}
+
+	t3 := ParseTicket("/repo/.scratch/e/issues/03-export.md", `# 03: Export
+
+**Blocked by:** [01 Research](01-research.md)、[02 Build UI](02-build-ui.md)、[99 Missing](99-missing.md)
+
+**Status:** ready-for-agent
+`, triage)
+	if !reflect.DeepEqual(t3.BlockerNums, []int{1, 2, 99}) {
+		t.Fatalf("expected blockers [1 2 99], got %v", t3.BlockerNums)
+	}
+
+	t4 := ParseTicket("/repo/.scratch/e/issues/04-wip.md", `# 04: WIP
+
+Blocked by: 01
+Status: claimed
+`, triage)
+
+	eff := Effort{Slug: "e", Tickets: []Ticket{t3, t1, t4, t2}}
+	ResolveEffortGraph(&eff)
+
+	if eff.Stats.Total != 4 || eff.Stats.Resolved != 1 || eff.Stats.Frontier != 1 || eff.Stats.Blocked != 1 || eff.Stats.InProgress != 1 {
+		t.Fatalf("unexpected stats: %+v", eff.Stats)
+	}
+	// Sorted by number: 1, 2, 3, 4.
+	if eff.Tickets[0].Derived != StateResolved ||
+		eff.Tickets[1].Derived != StateFrontier ||
+		eff.Tickets[2].Derived != StateBlocked ||
+		eff.Tickets[3].Derived != StateInProgress {
+		t.Fatalf("unexpected derived states: %v %v %v %v",
+			eff.Tickets[0].Derived, eff.Tickets[1].Derived, eff.Tickets[2].Derived, eff.Tickets[3].Derived)
+	}
+	if !eff.Tickets[2].HasDanglingBlocker {
+		t.Fatal("expected ticket 03 to flag HasDanglingBlocker for #99")
+	}
+	if len(eff.Tickets[0].Blocks) != 3 {
+		t.Fatalf("expected ticket 01 to block 3 downstream tickets, got %+v", eff.Tickets[0].Blocks)
+	}
+}
+
+func TestMultiContextDomainDocsAndDiscovery(t *testing.T) {
+	parent := t.TempDir()
+	proj := filepath.Join(parent, "multi-app")
+	mustWrite(t, filepath.Join(proj, "docs", "agents", "issue-tracker.md"), "# Issue tracker: GitHub\nUses gh CLI.\n")
+	mustWrite(t, filepath.Join(proj, "GLOSSARY-MAP.md"), "# Glossary Map\n\n- [Ordering](./src/ordering/GLOSSARY.md): orders\n")
+	mustWrite(t, filepath.Join(proj, "src", "ordering", "GLOSSARY.md"), "# Ordering\n\n**Order**: An order.\n")
+	mustWrite(t, filepath.Join(proj, "docs", "adr", "0001-root.md"), "# Root ADR\n")
+	mustWrite(t, filepath.Join(proj, "src", "ordering", "docs", "adr", "0001-order.md"), "# Order ADR\n")
+
+	// Non-matt folder should be ignored by DiscoverProjects.
+	mustWrite(t, filepath.Join(parent, "plain-repo", "README.md"), "# Plain\n")
+
+	found, err := DiscoverProjects(parent)
+	if err != nil {
+		t.Fatalf("DiscoverProjects: %v", err)
+	}
+	if !reflect.DeepEqual(found, []string{proj}) {
+		t.Fatalf("expected [%s], got %v", proj, found)
+	}
+
+	loaded := LoadProject(proj)
+	if loaded.Tracker != TrackerGitHub {
+		t.Fatalf("expected TrackerGitHub, got %q", loaded.Tracker)
+	}
+	if len(loaded.Glossaries) != 2 {
+		t.Fatalf("expected 2 glossaries (map + ordering), got %d", len(loaded.Glossaries))
+	}
+	if len(loaded.ADRs) != 2 {
+		t.Fatalf("expected 2 ADRs (root + ordering), got %d", len(loaded.ADRs))
+	}
+}
+
+func TestLoadRealMyGoAppReadOnly(t *testing.T) {
+	demoPath := "/home/yee/work/self/mygo-app"
+	if _, err := os.Stat(demoPath); err != nil {
+		t.Skip("demo repo /home/yee/work/self/mygo-app not present")
+	}
+
+	p := LoadProject(demoPath)
+	if p.Missing {
+		t.Fatal("expected demo project to load")
+	}
+	if p.Tracker != TrackerLocalMarkdown {
+		t.Fatalf("expected local-markdown tracker, got %q", p.Tracker)
+	}
+	if len(p.Efforts) != 1 || p.Efforts[0].Slug != "typora-mygo" {
+		t.Fatalf("expected 1 effort typora-mygo, got %+v", p.Efforts)
+	}
+	eff := p.Efforts[0]
+	if eff.MapDoc == nil || eff.SpecDoc == nil {
+		t.Fatalf("expected map.md and spec.md loaded")
+	}
+	if len(p.Glossaries) < 1 || len(p.ADRs) < 5 {
+		t.Fatalf("expected glossary and >=5 ADRs, got glossaries=%d adrs=%d", len(p.Glossaries), len(p.ADRs))
+	}
+	if eff.Stats.Total != 41 {
+		t.Fatalf("expected 41 tickets in typora-mygo, got %d", eff.Stats.Total)
+	}
+	if eff.Stats.Frontier == 0 || eff.Stats.Blocked == 0 || eff.Stats.Resolved == 0 {
+		t.Fatalf("expected non-zero frontier/blocked/resolved breakdown, got %+v", eff.Stats)
+	}
+	for _, tk := range eff.Tickets {
+		if tk.HasDanglingBlocker {
+			t.Fatalf("unexpected dangling blocker in ticket #%s: %+v", tk.NumLabel, tk.Blockers)
+		}
+	}
+}
+
+func mustWrite(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
