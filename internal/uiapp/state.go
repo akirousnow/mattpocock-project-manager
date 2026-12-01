@@ -30,10 +30,25 @@ const (
 )
 
 type cachedFileDiff struct {
-	content   string
-	lang      string
-	truncated bool
+	content     string
+	lang        string
+	truncated   bool
+	unavailable bool
 }
+
+type cachedCommitDetail struct {
+	detail      model.GitCommitDetail
+	unavailable bool
+}
+
+// gitDetailStatus reports why the selected commit's detail is or is not shown.
+type gitDetailStatus int
+
+const (
+	gitDetailNone gitDetailStatus = iota
+	gitDetailReady
+	gitDetailUnavailable
+)
 
 type FilterKind int
 
@@ -108,7 +123,7 @@ type App struct {
 	SelectedBranchName  string
 	SelectedChangePath  string
 	expandedCommitFiles map[string]bool
-	commitDetailCache   map[string]model.GitCommitDetail
+	commitDetailCache   map[string]cachedCommitDetail
 	commitFileDiffCache map[string]cachedFileDiff
 	fileDiffCache       map[string]cachedFileDiff
 }
@@ -121,7 +136,7 @@ func New(opts Options) *App {
 		services:            opts.Services,
 		ephemeralPaths:      make(map[string]bool),
 		expandedCommitFiles: make(map[string]bool),
-		commitDetailCache:   make(map[string]model.GitCommitDetail),
+		commitDetailCache:   make(map[string]cachedCommitDetail),
 		commitFileDiffCache: make(map[string]cachedFileDiff),
 		fileDiffCache:       make(map[string]cachedFileDiff),
 	}
@@ -950,20 +965,31 @@ func (a *App) ActiveChange() *model.GitFileStatus {
 }
 
 func (a *App) ActiveCommitDetail() (model.GitCommitDetail, bool) {
+	detail, status := a.ActiveCommitDetailState()
+	return detail, status == gitDetailReady
+}
+
+// ActiveCommitDetailState distinguishes a missing selection from a commit whose
+// content is not stored locally, so the detail pane can say which one it is.
+func (a *App) ActiveCommitDetailState() (model.GitCommitDetail, gitDetailStatus) {
 	wt := a.ActiveWorktree()
 	if wt == nil || a.SelectedCommitHash == "" {
-		return model.GitCommitDetail{}, false
+		return model.GitCommitDetail{}, gitDetailNone
 	}
 	key := wt.Path + "|" + a.SelectedCommitHash
-	if detail, ok := a.commitDetailCache[key]; ok {
-		return detail, true
+	if cached, ok := a.commitDetailCache[key]; ok {
+		if cached.unavailable {
+			return model.GitCommitDetail{}, gitDetailUnavailable
+		}
+		return cached.detail, gitDetailReady
 	}
 	detail, err := model.LoadGitCommitDetail(wt.Path, a.SelectedCommitHash)
 	if err != nil {
-		return model.GitCommitDetail{}, false
+		a.commitDetailCache[key] = cachedCommitDetail{unavailable: true}
+		return model.GitCommitDetail{}, gitDetailUnavailable
 	}
-	a.commitDetailCache[key] = detail
-	return detail, true
+	a.commitDetailCache[key] = cachedCommitDetail{detail: detail}
+	return detail, gitDetailReady
 }
 
 func (a *App) ActiveFileDiff(ch model.GitFileStatus) cachedFileDiff {
@@ -975,8 +1001,8 @@ func (a *App) ActiveFileDiff(ch model.GitFileStatus) cachedFileDiff {
 	if cached, ok := a.fileDiffCache[key]; ok {
 		return cached
 	}
-	text, lang, trunc := model.LoadGitFileDiff(wt.Path, ch)
-	res := cachedFileDiff{content: text, lang: lang, truncated: trunc}
+	text, lang, meta := model.LoadGitFileDiff(wt.Path, ch)
+	res := cachedFileDiff{content: text, lang: lang, truncated: meta.Truncated, unavailable: meta.Unavailable}
 	a.fileDiffCache[key] = res
 	return res
 }
@@ -1027,8 +1053,8 @@ func (a *App) CommitFileDiff(hash string, file model.GitCommitFileStat) cachedFi
 	if cached, ok := a.commitFileDiffCache[key]; ok {
 		return cached
 	}
-	text, trunc := model.LoadGitCommitFileDiff(wt.Path, hash, file)
-	res := cachedFileDiff{content: text, lang: "diff", truncated: trunc}
+	text, meta := model.LoadGitCommitFileDiff(wt.Path, hash, file)
+	res := cachedFileDiff{content: text, lang: "diff", truncated: meta.Truncated, unavailable: meta.Unavailable}
 	a.commitFileDiffCache[key] = res
 	return res
 }

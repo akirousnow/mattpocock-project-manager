@@ -72,6 +72,13 @@ type GitCommitFileStat struct {
 	Deleted string
 }
 
+// GitDiffMeta reports what a read-only diff could deliver. Unavailable means the
+// content is not stored locally (for example a partial clone) and was not fetched.
+type GitDiffMeta struct {
+	Truncated   bool
+	Unavailable bool
+}
+
 type GitCommitDetail struct {
 	Hash      string
 	ShortHash string
@@ -228,9 +235,9 @@ func LoadGitCommitDetail(worktreeDir, hash string) (GitCommitDetail, error) {
 }
 
 // LoadGitCommitFileDiff loads the size-bounded unified diff for a single file in a commit.
-func LoadGitCommitFileDiff(worktreeDir, hash string, file GitCommitFileStat) (string, bool) {
+func LoadGitCommitFileDiff(worktreeDir, hash string, file GitCommitFileStat) (string, GitDiffMeta) {
 	if strings.TrimSpace(hash) == "" || file.Path == "" {
-		return "", false
+		return "", GitDiffMeta{}
 	}
 	args := []string{
 		"show",
@@ -248,31 +255,32 @@ func LoadGitCommitFileDiff(worktreeDir, hash string, file GitCommitFileStat) (st
 	}
 	patchOut, err := runGitReadOnly(worktreeDir, args...)
 	if err != nil {
-		return "", false
+		return "", GitDiffMeta{Unavailable: true}
 	}
-	return truncateText(patchOut, maxDiffBytes)
+	text, trunc := truncateText(patchOut, maxDiffBytes)
+	return text, GitDiffMeta{Truncated: trunc}
 }
 
 // LoadGitFileDiff returns a size-bounded diff (or read-only content preview for untracked files).
-func LoadGitFileDiff(worktreeDir string, file GitFileStatus) (content string, lang string, truncated bool) {
+func LoadGitFileDiff(worktreeDir string, file GitFileStatus) (content string, lang string, meta GitDiffMeta) {
 	if file.Path == "" {
-		return "", "diff", false
+		return "", "diff", GitDiffMeta{}
 	}
 	if file.Kind == "untracked" {
 		full := filepath.Join(worktreeDir, filepath.FromSlash(file.Path))
 		if !isWithinRoot(worktreeDir, full) {
-			return "", "", false
+			return "", "", GitDiffMeta{}
 		}
 		data, err := os.ReadFile(full)
 		if err != nil {
-			return "", "", false
+			return "", "", GitDiffMeta{}
 		}
 		if bytes.IndexByte(data[:min(len(data), 4096)], 0) >= 0 {
-			return "(binary file)", "", false
+			return "(binary file)", "", GitDiffMeta{}
 		}
 		ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(file.Path)), ".")
 		text, trunc := truncateText(string(data), maxFileBytes)
-		return text, ext, trunc
+		return text, ext, GitDiffMeta{Truncated: trunc}
 	}
 
 	// A rename pairs the index entry with its original path, so show the rename
@@ -282,7 +290,7 @@ func LoadGitFileDiff(worktreeDir string, file GitFileStatus) (content string, la
 		unstaged, _ := runGitReadOnly(worktreeDir, "diff", "--no-color", "--", file.Path)
 		if out := strings.TrimSpace(staged + "\n" + unstaged); out != "" {
 			text, trunc := truncateText(out, maxDiffBytes)
-			return text, "diff", trunc
+			return text, "diff", GitDiffMeta{Truncated: trunc}
 		}
 	}
 
@@ -293,9 +301,14 @@ func LoadGitFileDiff(worktreeDir string, file GitFileStatus) (content string, la
 		staged, _ := runGitReadOnly(worktreeDir, "diff", "--no-color", "--cached", "--", file.Path)
 		unstaged, _ := runGitReadOnly(worktreeDir, "diff", "--no-color", "--", file.Path)
 		out = strings.TrimSpace(staged + "\n" + unstaged)
+		if strings.TrimSpace(out) == "" && err != nil {
+			// Git could not build the diff (HEAD's copy is not stored locally) and
+			// nothing was fetched to replace it.
+			return "", "diff", GitDiffMeta{Unavailable: true}
+		}
 	}
 	text, trunc := truncateText(out, maxDiffBytes)
-	return text, "diff", trunc
+	return text, "diff", GitDiffMeta{Truncated: trunc}
 }
 
 func runGitReadOnly(dir string, args ...string) (string, error) {
@@ -307,6 +320,9 @@ func runGitReadOnly(dir string, args ...string) (string, error) {
 	fullArgs = append(fullArgs, args...)
 
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
+	// A partial clone would otherwise fetch a missing blob on demand, writing objects
+	// into the managed Project's Git directory. Refuse the fetch; report unavailability instead.
+	cmd.Env = append(os.Environ(), "GIT_NO_LAZY_FETCH=1")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

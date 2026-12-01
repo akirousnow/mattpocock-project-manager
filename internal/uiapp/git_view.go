@@ -16,6 +16,11 @@ import (
 	"mattpocock-pm/internal/model"
 )
 
+// gitContentUnavailableTitle marks a preview whose content is not stored locally.
+// The read-only boundary forbids fetching it, so the pane names the state instead
+// of showing an empty diff.
+const gitContentUnavailableTitle = "内容未保存在本地"
+
 func (a *App) gitMiddlePane(c *ui.Context, tk *theme.Tokens) {
 	a.EnsureGitLoaded()
 	if !a.GitRepo.IsGit {
@@ -412,10 +417,16 @@ func (a *App) gitDetailPane(c *ui.Context, tk *theme.Tokens) {
 }
 
 func (a *App) gitCommitDetailView(c *ui.Context, tk *theme.Tokens) {
-	detail, ok := a.ActiveCommitDetail()
-	if !ok {
+	detail, status := a.ActiveCommitDetailState()
+	if status != gitDetailReady {
+		icon := lucide.GitCommitHorizontal()
+		title := "选择提交查看详情"
+		if status == gitDetailUnavailable {
+			icon = lucide.CloudOff()
+			title = gitContentUnavailableTitle
+		}
 		ui.Column(c).Grow(1).Center().Children(func() {
-			display.Empty(c, display.EmptyProps{Icon: lucide.GitCommitHorizontal(), Title: "选择提交查看详情"})
+			display.Empty(c, display.EmptyProps{Icon: icon, Title: title})
 		})
 		return
 	}
@@ -560,6 +571,10 @@ func (a *App) gitCommitDetailView(c *ui.Context, tk *theme.Tokens) {
 								hairlineH(c, tk)
 								diff := a.CommitFileDiff(detail.Hash, f)
 								ui.Column(c.Key("diff")).Background(tk.BgContainer).Padding(8, 12).AlignItems(ui.Stretch).Children(func() {
+									if diff.unavailable {
+										ui.Text(c, gitContentUnavailableTitle).FontSize(12).TextColor(tk.TextTertiary)
+										return
+									}
 									if strings.TrimSpace(diff.content) == "" {
 										ui.Text(c, "无文本差异").FontSize(12).TextColor(tk.TextTertiary)
 										return
@@ -611,6 +626,10 @@ func (a *App) gitChangeDetail(c *ui.Context, tk *theme.Tokens) {
 
 	layout.ScrollArea(c, layout.ScrollAreaProps{State: &a.DetailScroll}, func() {
 		ui.Column(c.Key("fdiff:"+ch.Path)).Padding(16, 20, 32, 20).AlignItems(ui.Stretch).Children(func() {
+			if diff.unavailable {
+				display.Empty(c, display.EmptyProps{Icon: lucide.CloudOff(), Title: gitContentUnavailableTitle})
+				return
+			}
 			if strings.TrimSpace(diff.content) == "" {
 				display.Empty(c, display.EmptyProps{Icon: lucide.FileDiff(), Title: "无文本差异"})
 				return
