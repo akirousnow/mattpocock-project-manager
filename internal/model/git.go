@@ -290,7 +290,7 @@ func LoadGitFileDiff(worktreeDir string, file GitFileStatus) (content string, la
 		unstaged, _ := runGitReadOnly(worktreeDir, "diff", "--no-color", "--", file.Path)
 		if out := strings.TrimSpace(staged + "\n" + unstaged); out != "" {
 			text, trunc := truncateText(out, maxDiffBytes)
-			return text, "diff", trunc
+			return text, "diff", GitDiffMeta{Truncated: trunc}
 		}
 	}
 

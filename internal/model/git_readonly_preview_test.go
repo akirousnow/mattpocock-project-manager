@@ -8,15 +8,6 @@ import (
 	"testing"
 )
 
-func reviewInitGit(t *testing.T) string {
-	t.Helper()
-	root := t.TempDir()
-	mustRunGit(t, root, "init")
-	mustRunGit(t, root, "config", "user.name", "Review")
-	mustRunGit(t, root, "config", "user.email", "review@example.invalid")
-	return root
-}
-
 func TestReviewPartialClonePreviewDoesNotWriteGitObjects(t *testing.T) {
 	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
 	origin := reviewInitGit(t)
