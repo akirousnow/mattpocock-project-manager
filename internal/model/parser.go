@@ -16,6 +16,7 @@ var (
 	reMDLink       = regexp.MustCompile(`\[([^\]]+)\]\(([^)]+)\)`)
 	reMDLinkRefDef = regexp.MustCompile(`(?m)^ {0,3}\[([^\]]+)\]:[ \t]*(?:<([^>]+)>|(\S+))`)
 	reMDLinkRef    = regexp.MustCompile(`\[([^\]]+)\]\[([^\]]*)\]`)
+	reMDLinkShort  = regexp.MustCompile(`\[([^\[\]]+)\]`)
 	reLeadingNum   = regexp.MustCompile(`^#?0*(\d+)\b`)
 	reBareNum      = regexp.MustCompile(`#?0*(\d+)`)
 	reChecklist    = regexp.MustCompile(`^\s*[-*+]\s+\[([ xX])\]\s+`)
@@ -160,7 +161,7 @@ func ParseTicket(path, content string, triageMap map[string]string) Ticket {
 	if t.Title == "" {
 		t.Title = strings.ReplaceAll(t.Slug, "-", " ")
 	}
-	t.CanonicalStatus = canonicalizeStatus(t.RawStatus, triageMap)
+	t.CanonicalStatus = canonicalizeStatus(t.RawStatus, triageMap, t.Kind == TicketDecision)
 	return t
 }
 
@@ -233,6 +234,19 @@ func parseBlockerNumbers(val string) []int {
 			nums = append(nums, n)
 		}
 	}
+	// Every reference form names one Ticket by its leading number, so the
+	// conversion and the deduplicated insertion live in one place.
+	addLeading := func(text string) {
+		m := reLeadingNum.FindStringSubmatch(strings.TrimSpace(text))
+		if m == nil {
+			return
+		}
+		n, err := strconv.Atoi(m[1])
+		if err != nil {
+			return
+		}
+		add(n)
+	}
 
 	// Each reference names one ticket: a bare number, a Markdown link, or a
 	// number followed by the ticket title. Only the leading number counts, so
@@ -243,14 +257,10 @@ func parseBlockerNumbers(val string) []int {
 			sub := reMDLink.FindStringSubmatch(match)
 			if len(sub) == 3 {
 				base := filepath.Base(strings.TrimSpace(sub[2]))
-				if m := reLeadingNum.FindStringSubmatch(base); m != nil {
-					if n, err := strconv.Atoi(m[1]); err == nil {
-						add(n)
-					}
-				} else if m := reLeadingNum.FindStringSubmatch(strings.TrimSpace(sub[1])); m != nil {
-					if n, err := strconv.Atoi(m[1]); err == nil {
-						add(n)
-					}
+				if reLeadingNum.MatchString(base) {
+					addLeading(base)
+				} else {
+					addLeading(sub[1])
 				}
 			}
 			return " "
@@ -262,19 +272,11 @@ func parseBlockerNumbers(val string) []int {
 		}
 		if onlyNumbers(fields) {
 			for _, token := range fields {
-				if m := reBareNum.FindStringSubmatch(token); m != nil {
-					if n, err := strconv.Atoi(m[1]); err == nil {
-						add(n)
-					}
-				}
+				addLeading(token)
 			}
 			continue
 		}
-		if m := reLeadingNum.FindStringSubmatch(strings.Join(fields, " ")); m != nil {
-			if n, err := strconv.Atoi(m[1]); err == nil {
-				add(n)
-			}
-		}
+		addLeading(strings.Join(fields, " "))
 	}
 	return nums
 }
@@ -298,12 +300,16 @@ var wayfinderLifecycle = map[string]bool{
 	"resolved": true,
 }
 
-func canonicalizeStatus(raw string, triageMap map[string]string) string {
+// canonicalizeStatus resolves a Ticket's Status line. Wayfinder decision Tickets
+// record lifecycle states in Status, so their lifecycle wins. Implementation
+// Tickets keep their own triage vocabulary: the custom mapping applies first and
+// an unmapped label such as "resolved" stays as written.
+func canonicalizeStatus(raw string, triageMap map[string]string, wayfinder bool) string {
 	norm := strings.ToLower(strings.TrimSpace(raw))
 	if norm == "" {
 		return ""
 	}
-	if wayfinderLifecycle[norm] {
+	if wayfinder && wayfinderLifecycle[norm] {
 		return norm
 	}
 	if mapped, ok := triageMap[norm]; ok {
