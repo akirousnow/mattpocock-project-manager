@@ -148,6 +148,21 @@ func TestHeadlessRenderMyGoAppDemoReadOnly(t *testing.T) {
 		tt.Frame()
 	}
 
+	// Expand multiple files simultaneously on a multi-file commit and paint full image.
+	app.SetTab(TabGit)
+	app.SetGitSubView(GitViewLogs)
+	for _, cm := range app.GitCommits {
+		app.SelectCommit(cm.Hash)
+		if detail, ok := app.ActiveCommitDetail(); ok && len(detail.Files) >= 5 {
+			for i := 0; i < 4; i++ {
+				app.ToggleCommitFile(detail.Hash, detail.Files[i].Path)
+			}
+			tt.Frame()
+			_ = tt.Image()
+			break
+		}
+	}
+
 	if dumpDir := os.Getenv("MATT_PM_SNAPSHOT_DIR"); dumpDir != "" {
 		app.SetFilter(FilterAll)
 		app.SetTab(TabTickets)
@@ -158,14 +173,17 @@ func TestHeadlessRenderMyGoAppDemoReadOnly(t *testing.T) {
 
 		app.SetTab(TabGit)
 		app.SetGitSubView(GitViewLogs)
-		tt.SetDark(false)
-		tt.Frame()
-		dumpPNG(t, filepath.Join(dumpDir, "demo-light-git-logs.png"), tt.Image())
-
-		app.SetGitSubView(GitViewBranches)
+		// Find a multi-file commit and expand one file inline for visual verification.
+		for _, cm := range app.GitCommits {
+			app.SelectCommit(cm.Hash)
+			if detail, ok := app.ActiveCommitDetail(); ok && len(detail.Files) >= 3 {
+				app.ToggleCommitFile(detail.Hash, detail.Files[1].Path)
+				break
+			}
+		}
 		tt.SetDark(true)
 		tt.Frame()
-		dumpPNG(t, filepath.Join(dumpDir, "demo-dark-git-branches.png"), tt.Image())
+		dumpPNG(t, filepath.Join(dumpDir, "demo-inline-file-diff.png"), tt.Image())
 	}
 }
 
@@ -186,7 +204,8 @@ func TestHeadlessGitWorktreesUI(t *testing.T) {
 	runGitTest(t, mainRepo, "add", ".")
 	runGitTest(t, mainRepo, "commit", "-m", "feat: bootstrap")
 	writeFile(t, filepath.Join(mainRepo, "app.go"), "package main\n\nfunc main() {}\n")
-	runGitTest(t, mainRepo, "add", "app.go")
+	writeFile(t, filepath.Join(mainRepo, "util.go"), "package main\n\n// helper comment\nfunc helper(x int) int {\n\treturn x + 1\n}\n")
+	runGitTest(t, mainRepo, "add", "app.go", "util.go")
 	runGitTest(t, mainRepo, "commit", "-m", "feat: add main")
 
 	runGitTest(t, mainRepo, "worktree", "add", "-b", "feat/worktree-demo", wtDir)
@@ -204,6 +223,35 @@ func TestHeadlessGitWorktreesUI(t *testing.T) {
 	}
 	if !tt.HasText("Worktrees") || !tt.HasText("feat/worktree-demo") || !tt.HasText("feat: add main") {
 		t.Fatalf("expected git worktree and commit texts visible")
+	}
+
+	// Click BOTH app.go and util.go inside Files list -> expands both inline diffs simultaneously
+	// without duplicate-key state collisions or spanPaint out-of-range panics.
+	detail, ok := app.ActiveCommitDetail()
+	if !ok || len(detail.Files) != 2 {
+		t.Fatalf("expected active commit detail with 2 files, got %+v", detail)
+	}
+	if app.IsCommitFileExpanded(detail.Hash, "app.go") || app.IsCommitFileExpanded(detail.Hash, "util.go") {
+		t.Fatal("expected file diffs collapsed by default")
+	}
+	if err := tt.Click("app.go"); err != nil {
+		t.Fatalf("click app.go in Files list: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("util.go"); err != nil {
+		t.Fatalf("click util.go in Files list: %v", err)
+	}
+	tt.Frame()
+	_ = tt.Image()
+	if !app.IsCommitFileExpanded(detail.Hash, "app.go") || !app.IsCommitFileExpanded(detail.Hash, "util.go") {
+		t.Fatal("expected both app.go and util.go diffs expanded simultaneously")
+	}
+	// Toggle Expand/Collapse all and repaint.
+	app.ToggleAllCommitFiles(detail)
+	tt.Frame()
+	_ = tt.Image()
+	if app.IsCommitFileExpanded(detail.Hash, "app.go") || app.IsCommitFileExpanded(detail.Hash, "util.go") {
+		t.Fatal("expected both diffs collapsed after ToggleAllCommitFiles")
 	}
 
 	// Click linked worktree, then switch to Status to view dirty diff.

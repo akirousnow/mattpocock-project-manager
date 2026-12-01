@@ -72,8 +72,9 @@ func TestGitRepoWorktreesLogsAndDiffs(t *testing.T) {
 	if !strings.Contains(detail.Body, "Detailed commit body.") || len(detail.Files) != 1 || detail.Files[0].Path != "README.md" {
 		t.Fatalf("unexpected commit detail: %+v", detail)
 	}
-	if !strings.Contains(detail.Diff, "+Second line.") {
-		t.Fatalf("expected unified diff content, got %q", detail.Diff)
+	fileDiff, _ := LoadGitCommitFileDiff(mainRepo, commits[0].Hash, detail.Files[0])
+	if !strings.Contains(fileDiff, "+Second line.") {
+		t.Fatalf("expected per-file unified diff content, got %q", fileDiff)
 	}
 
 	// Verify LoadGitFileDiff on modified and untracked files in linked worktree.

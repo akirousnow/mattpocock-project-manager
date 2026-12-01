@@ -148,65 +148,75 @@ func (a *App) worktreeSection(c *ui.Context, tk *theme.Tokens) {
 			ui.Text(c, fmt.Sprintf("%d", len(wts))).FontSize(11).FontFeatures("tnum").TextColor(tk.TextQuaternary).SingleLine()
 		})
 
-		for i := range wts {
-			wt := wts[i]
-			active := wt.Path == a.SelectedWorktreePath
-			cWT := c.Key("wt:" + wt.Path)
+		renderList := func() {
+			ui.Column(c).Gap(4).AlignItems(ui.Stretch).Children(func() {
+				for i := range wts {
+					wt := wts[i]
+					active := wt.Path == a.SelectedWorktreePath
+					cWT := c.Key("wt:" + wt.Path)
 
-			label := wt.Branch
-			if label == "" {
-				if wt.Detached {
-					label = "detached @" + wt.ShortHead
-				} else {
-					label = wt.Name
-				}
-			}
-
-			row := ui.ButtonBase(cWT).Label(label).Column().Padding(6, 8).Gap(3).
-				AlignItems(ui.Stretch).Radius(tk.BorderRadiusSM).Cursor(ui.CursorPointer)
-			switch {
-			case active:
-				row.Background(tk.BgElevated).Border(1, tk.PrimaryBorder)
-			case row.Hovered():
-				row.Background(tk.FillTertiary).Border(1, ui.Color{})
-			default:
-				row.Border(1, ui.Color{})
-			}
-
-			row.Children(func() {
-				ui.Row(cWT).Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Icon(cWT, lucide.GitBranch()).FontSize(13).TextColor(tk.TextSecondary).Shrink(0)
-					ui.Text(cWT, label).FontSize(12).FontWeight(500).TextColor(tk.Text).
-						SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-
-					if wt.IsMain && len(wts) > 1 {
-						display.Tag(cWT, "main", display.TagProps{Variant: display.TagOutlined, Size: theme.Small})
-					}
-					if wt.Locked {
-						display.Tag(cWT, "locked", display.TagProps{Variant: display.TagFilled, Color: display.TagWarning, Size: theme.Small})
-					}
-					if wt.Prunable {
-						display.Tag(cWT, "prunable", display.TagProps{Variant: display.TagFilled, Color: display.TagError, Size: theme.Small})
+					label := wt.Branch
+					if label == "" {
+						if wt.Detached {
+							label = "detached @" + wt.ShortHead
+						} else {
+							label = wt.Name
+						}
 					}
 
-					if wt.DirtyCount == 0 {
-						ui.Box(cWT).Size(6, 6).Radius(3).Background(tk.Success).Shrink(0)
-					} else {
-						display.Tag(cWT, fmt.Sprintf("~%d", wt.DirtyCount), display.TagProps{
-							Variant: display.TagFilled,
-							Color:   display.TagWarning,
-							Size:    theme.Small,
+					row := ui.ButtonBase(cWT).Label(label).Column().Padding(6, 8).Gap(3).
+						AlignItems(ui.Stretch).Radius(tk.BorderRadiusSM).Cursor(ui.CursorPointer)
+					switch {
+					case active:
+						row.Background(tk.BgElevated).Border(1, tk.PrimaryBorder)
+					case row.Hovered():
+						row.Background(tk.FillTertiary).Border(1, ui.Color{})
+					default:
+						row.Border(1, ui.Color{})
+					}
+
+					row.Children(func() {
+						ui.Row(cWT).Gap(6).AlignItems(ui.Center).Children(func() {
+							ui.Icon(cWT, lucide.GitBranch()).FontSize(13).TextColor(tk.TextSecondary).Shrink(0)
+							ui.Text(cWT, label).FontSize(12).FontWeight(500).TextColor(tk.Text).
+								SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+
+							if wt.IsMain && len(wts) > 1 {
+								display.Tag(cWT, "main", display.TagProps{Variant: display.TagOutlined, Size: theme.Small})
+							}
+							if wt.Locked {
+								display.Tag(cWT, "locked", display.TagProps{Variant: display.TagFilled, Color: display.TagWarning, Size: theme.Small})
+							}
+							if wt.Prunable {
+								display.Tag(cWT, "prunable", display.TagProps{Variant: display.TagFilled, Color: display.TagError, Size: theme.Small})
+							}
+
+							if wt.DirtyCount == 0 {
+								ui.Box(cWT).Size(6, 6).Radius(3).Background(tk.Success).Shrink(0)
+							} else {
+								display.Tag(cWT, fmt.Sprintf("~%d", wt.DirtyCount), display.TagProps{
+									Variant: display.TagFilled,
+									Color:   display.TagWarning,
+									Size:    theme.Small,
+								})
+							}
 						})
+						if !wt.IsMain {
+							ui.Text(cWT, wt.Path).FontSize(11).TextColor(tk.TextTertiary).SingleLine().Ellipsis("…")
+						}
+					})
+
+					if row.Clicked() {
+						a.SelectWorktree(wt.Path)
 					}
-				})
-				if !wt.IsMain {
-					ui.Text(cWT, wt.Path).FontSize(11).TextColor(tk.TextTertiary).SingleLine().Ellipsis("…")
 				}
 			})
+		}
 
-			if row.Clicked() {
-				a.SelectWorktree(wt.Path)
-			}
+		if len(wts) > 4 {
+			layout.ScrollArea(c, layout.ScrollAreaProps{}, renderList).Height(196)
+		} else {
+			renderList()
 		}
 	})
 }
@@ -430,13 +440,20 @@ func (a *App) gitCommitDetailView(c *ui.Context, tk *theme.Tokens) {
 		})
 
 		ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
-			diffBtn := action.ActionIcon(c, lucide.FileDiff(), action.ActionIconProps{
-				Size:   theme.Small,
-				Active: a.GitShowDiff,
-				Title:  "切换 Diff",
-			})
-			if diffBtn.Clicked() {
-				a.GitShowDiff = !a.GitShowDiff
+			if len(detail.Files) > 0 {
+				allExpanded := a.AllCommitFilesExpanded(detail)
+				title := "展开全部 Diff"
+				if allExpanded {
+					title = "折叠全部 Diff"
+				}
+				diffBtn := action.ActionIcon(c, lucide.FileDiff(), action.ActionIconProps{
+					Size:   theme.Small,
+					Active: allExpanded,
+					Title:  title,
+				})
+				if diffBtn.Clicked() {
+					a.ToggleAllCommitFiles(detail)
+				}
 			}
 			action.CopyButton(c, detail.Hash, action.CopyButtonProps{Size: theme.Small})
 		})
@@ -489,37 +506,76 @@ func (a *App) gitCommitDetailView(c *ui.Context, tk *theme.Tokens) {
 				}
 			})
 
-			// Changed files summary.
+			// Changed files list with inline click-to-expand diff per file.
 			if len(detail.Files) > 0 {
-				ui.Column(c).Gap(4).Padding(10, 12).Radius(tk.BorderRadius).
-					Background(tk.BgContainerSecondary).Border(1, tk.BorderSecondary).AlignItems(ui.Stretch).Children(func() {
-					ui.Text(c, fmt.Sprintf("Files · %d", len(detail.Files))).FontSize(11).FontWeight(600).
-						FontFeatures("tnum").TextColor(tk.TextTertiary).Margin(0, 0, 4, 0)
+				ui.Column(c).Radius(tk.BorderRadius).
+					Background(tk.BgContainerSecondary).Border(1, tk.BorderSecondary).Clip().AlignItems(ui.Stretch).Children(func() {
+					ui.Row(c).Height(34).PaddingX(12).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, fmt.Sprintf("Files · %d", len(detail.Files))).FontSize(11).FontWeight(600).
+							FontFeatures("tnum").TextColor(tk.TextTertiary).SingleLine()
+					})
+
 					for _, f := range detail.Files {
-						ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-							ui.Text(c, f.Path).FontSize(12).TextColor(tk.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-							ui.Row(c).Gap(6).Shrink(0).Children(func() {
-								if f.Added != "" && f.Added != "0" {
-									ui.Text(c, "+"+f.Added).FontSize(11).FontFeatures("tnum").TextColor(tk.SuccessText).SingleLine()
+						expanded := a.IsCommitFileExpanded(detail.Hash, f.Path)
+						fileKey := "cf:" + detail.Hash + ":" + f.Path
+
+						ui.Column(c.Key(fileKey)).AlignItems(ui.Stretch).Children(func() {
+							hairlineH(c, tk)
+
+							displayPath := f.Path
+							if f.OldPath != "" && f.OldPath != f.Path {
+								displayPath = f.OldPath + " -> " + f.Path
+							}
+
+							row := ui.ButtonBase(c.Key("row")).Label(f.Path).Row().Height(32).PaddingX(10).Gap(8).
+								AlignItems(ui.Center).Justify(ui.Start).Cursor(ui.CursorPointer)
+							if expanded {
+								row.Background(tk.FillQuaternary)
+							} else if row.Hovered() {
+								row.Background(tk.FillTertiary)
+							}
+
+							row.Children(func() {
+								chev := lucide.ChevronRight()
+								if expanded {
+									chev = lucide.ChevronDown()
 								}
-								if f.Deleted != "" && f.Deleted != "0" {
-									ui.Text(c, "-"+f.Deleted).FontSize(11).FontFeatures("tnum").TextColor(tk.ErrorText).SingleLine()
-								}
+								ui.Icon(c, chev).FontSize(13).TextColor(tk.TextTertiary).Shrink(0)
+								ui.Text(c, displayPath).FontSize(12).TextColor(tk.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+								ui.Row(c).Gap(6).Shrink(0).Children(func() {
+									if f.Added != "" && f.Added != "0" {
+										ui.Text(c, "+"+f.Added).FontSize(11).FontFeatures("tnum").TextColor(tk.SuccessText).SingleLine()
+									}
+									if f.Deleted != "" && f.Deleted != "0" {
+										ui.Text(c, "-"+f.Deleted).FontSize(11).FontFeatures("tnum").TextColor(tk.ErrorText).SingleLine()
+									}
+								})
 							})
+
+							if row.Clicked() {
+								a.ToggleCommitFile(detail.Hash, f.Path)
+							}
+
+							if expanded {
+								hairlineH(c, tk)
+								diff := a.CommitFileDiff(detail.Hash, f)
+								ui.Column(c.Key("diff")).Background(tk.BgContainer).Padding(8, 12).AlignItems(ui.Stretch).Children(func() {
+									if strings.TrimSpace(diff.content) == "" {
+										ui.Text(c, "无文本差异").FontSize(12).TextColor(tk.TextTertiary)
+										return
+									}
+									code.Highlighter(c, diff.content, code.HighlighterProps{
+										Language:     "diff",
+										Variant:      code.Borderless,
+										Wrap:         true,
+										HideLanguage: true,
+										NoCopy:       true,
+										FontSize:     12,
+									})
+								})
+							}
 						})
 					}
-				})
-			}
-
-			// Unified diff.
-			if a.GitShowDiff && strings.TrimSpace(detail.Diff) != "" {
-				code.Highlighter(c, detail.Diff, code.HighlighterProps{
-					Language:     "diff",
-					Variant:      code.Outlined,
-					Wrap:         true,
-					HideLanguage: true,
-					NoCopy:       true,
-					FontSize:     12,
 				})
 			}
 		})

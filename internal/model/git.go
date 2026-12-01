@@ -65,6 +65,7 @@ type GitCommit struct {
 
 type GitCommitFileStat struct {
 	Path    string
+	OldPath string // non-empty for renames
 	Added   string
 	Deleted string
 }
@@ -79,8 +80,6 @@ type GitCommitDetail struct {
 	Refs      []string
 	Parents   []string
 	Files     []GitCommitFileStat
-	Diff      string
-	Truncated bool
 }
 
 type GitRepo struct {
@@ -201,7 +200,8 @@ func LoadGitLog(worktreeDir, ref string, limit int) []GitCommit {
 	return parseGitLog(out)
 }
 
-// LoadGitCommitDetail loads commit metadata, file stats, and a size-bounded unified diff.
+// LoadGitCommitDetail loads commit metadata and NUL-delimited file numstats (without
+// loading the full patch upfront; individual file diffs load on demand via LoadGitCommitFileDiff).
 func LoadGitCommitDetail(worktreeDir, hash string) (GitCommitDetail, error) {
 	if strings.TrimSpace(hash) == "" {
 		return GitCommitDetail{}, errors.New("empty commit hash")
@@ -212,6 +212,7 @@ func LoadGitCommitDetail(worktreeDir, hash string) (GitCommitDetail, error) {
 		"show",
 		"--no-color",
 		"--numstat",
+		"-z",
 		"-m",
 		"--first-parent",
 		"--format=%H%x1f%h%x1f%an%x1f%aI%x1f%D%x1f%P%x1f%s%x1f%b%x1e",
@@ -221,10 +222,15 @@ func LoadGitCommitDetail(worktreeDir, hash string) (GitCommitDetail, error) {
 		return GitCommitDetail{}, err
 	}
 
-	detail := parseCommitMetaAndStats(metaOut)
+	return parseCommitMetaAndStats(metaOut), nil
+}
 
-	patchOut, err := runGitReadOnly(
-		worktreeDir,
+// LoadGitCommitFileDiff loads the size-bounded unified diff for a single file in a commit.
+func LoadGitCommitFileDiff(worktreeDir, hash string, file GitCommitFileStat) (string, bool) {
+	if strings.TrimSpace(hash) == "" || file.Path == "" {
+		return "", false
+	}
+	args := []string{
 		"show",
 		"--no-color",
 		"--format=",
@@ -232,11 +238,17 @@ func LoadGitCommitDetail(worktreeDir, hash string) (GitCommitDetail, error) {
 		"-m",
 		"--first-parent",
 		hash,
-	)
-	if err == nil {
-		detail.Diff, detail.Truncated = truncateText(patchOut, maxDiffBytes)
+		"--",
+		file.Path,
 	}
-	return detail, nil
+	if file.OldPath != "" && file.OldPath != file.Path {
+		args = append(args, file.OldPath)
+	}
+	patchOut, err := runGitReadOnly(worktreeDir, args...)
+	if err != nil {
+		return "", false
+	}
+	return truncateText(patchOut, maxDiffBytes)
 }
 
 // LoadGitFileDiff returns a size-bounded diff (or read-only content preview for untracked files).
@@ -455,18 +467,40 @@ func parseCommitMetaAndStats(raw string) GitCommitDetail {
 		detail.Subject = strings.TrimSpace(parts[6])
 		detail.Body = strings.TrimSpace(parts[7])
 	}
-	for _, line := range strings.Split(strings.ReplaceAll(statPart, "\r\n", "\n"), "\n") {
-		if line == "" {
+	statPart = strings.TrimLeft(statPart, "\r\n\x00")
+	tokens := strings.Split(statPart, "\x00")
+	for i := 0; i < len(tokens); i++ {
+		tok := strings.TrimLeft(tokens[i], "\r\n")
+		if tok == "" {
 			continue
 		}
-		cols := strings.SplitN(line, "\t", 3)
+		cols := strings.SplitN(tok, "\t", 3)
 		if len(cols) != 3 {
 			continue
 		}
+		added := strings.TrimSpace(cols[0])
+		deleted := strings.TrimSpace(cols[1])
+		path := cols[2]
+		if path == "" && i+2 < len(tokens) {
+			// Rename entry under --numstat -z: added\tdeleted\t\0old\0new\0
+			oldPath := tokens[i+1]
+			newPath := tokens[i+2]
+			i += 2
+			detail.Files = append(detail.Files, GitCommitFileStat{
+				Added:   added,
+				Deleted: deleted,
+				OldPath: oldPath,
+				Path:    newPath,
+			})
+			continue
+		}
+		if path == "" {
+			continue
+		}
 		detail.Files = append(detail.Files, GitCommitFileStat{
-			Added:   strings.TrimSpace(cols[0]),
-			Deleted: strings.TrimSpace(cols[1]),
-			Path:    strings.TrimSpace(cols[2]),
+			Added:   added,
+			Deleted: deleted,
+			Path:    path,
 		})
 	}
 	return detail

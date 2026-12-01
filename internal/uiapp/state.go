@@ -91,24 +91,26 @@ type App struct {
 	GitLogRef            string // "" = worktree HEAD, "--all" = all refs, or branch name
 	GitSearchQuery       string
 	GitCommits           []model.GitCommit
-	SelectedCommitHash   string
-	SelectedBranchName   string
-	SelectedChangePath   string
-	GitShowDiff          bool
-	commitDetailCache    map[string]model.GitCommitDetail
-	fileDiffCache        map[string]cachedFileDiff
+	SelectedCommitHash  string
+	SelectedBranchName  string
+	SelectedChangePath  string
+	expandedCommitFiles map[string]bool
+	commitDetailCache   map[string]model.GitCommitDetail
+	commitFileDiffCache map[string]cachedFileDiff
+	fileDiffCache       map[string]cachedFileDiff
 }
 
 func New(opts Options) *App {
 	cfg, _ := config.Load(opts.ConfigPath)
 	a := &App{
-		cfgPath:           opts.ConfigPath,
-		cfg:               cfg,
-		services:          opts.Services,
-		ephemeralPaths:    make(map[string]bool),
-		GitShowDiff:       true,
-		commitDetailCache: make(map[string]model.GitCommitDetail),
-		fileDiffCache:     make(map[string]cachedFileDiff),
+		cfgPath:             opts.ConfigPath,
+		cfg:                 cfg,
+		services:            opts.Services,
+		ephemeralPaths:      make(map[string]bool),
+		expandedCommitFiles: make(map[string]bool),
+		commitDetailCache:   make(map[string]model.GitCommitDetail),
+		commitFileDiffCache: make(map[string]cachedFileDiff),
+		fileDiffCache:       make(map[string]cachedFileDiff),
 	}
 
 	paths := slices.Clone(cfg.Projects)
@@ -651,13 +653,16 @@ func (a *App) resetGitState() {
 	a.SelectedCommitHash = ""
 	a.SelectedBranchName = ""
 	a.SelectedChangePath = ""
+	clear(a.expandedCommitFiles)
 	clear(a.commitDetailCache)
+	clear(a.commitFileDiffCache)
 	clear(a.fileDiffCache)
 }
 
 func (a *App) invalidateGitCache() {
 	a.gitLoadedSig = ""
 	clear(a.commitDetailCache)
+	clear(a.commitFileDiffCache)
 	clear(a.fileDiffCache)
 }
 
@@ -679,6 +684,7 @@ func (a *App) EnsureGitLoaded() {
 	a.gitLoadedRoot = p.Root
 	a.gitLoadedSig = p.Signature
 	clear(a.commitDetailCache)
+	clear(a.commitFileDiffCache)
 	clear(a.fileDiffCache)
 
 	if !a.GitRepo.IsGit || len(a.GitRepo.Worktrees) == 0 {
@@ -818,6 +824,58 @@ func (a *App) ActiveFileDiff(ch model.GitFileStatus) cachedFileDiff {
 	text, lang, trunc := model.LoadGitFileDiff(wt.Path, ch)
 	res := cachedFileDiff{content: text, lang: lang, truncated: trunc}
 	a.fileDiffCache[key] = res
+	return res
+}
+
+func (a *App) IsCommitFileExpanded(hash, path string) bool {
+	return a.expandedCommitFiles[hash+"|"+path]
+}
+
+func (a *App) ToggleCommitFile(hash, path string) {
+	key := hash + "|" + path
+	if a.expandedCommitFiles[key] {
+		delete(a.expandedCommitFiles, key)
+		return
+	}
+	a.expandedCommitFiles[key] = true
+}
+
+func (a *App) AllCommitFilesExpanded(detail model.GitCommitDetail) bool {
+	if len(detail.Files) == 0 {
+		return false
+	}
+	for _, f := range detail.Files {
+		if !a.expandedCommitFiles[detail.Hash+"|"+f.Path] {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *App) ToggleAllCommitFiles(detail model.GitCommitDetail) {
+	expand := !a.AllCommitFilesExpanded(detail)
+	for _, f := range detail.Files {
+		key := detail.Hash + "|" + f.Path
+		if expand {
+			a.expandedCommitFiles[key] = true
+		} else {
+			delete(a.expandedCommitFiles, key)
+		}
+	}
+}
+
+func (a *App) CommitFileDiff(hash string, file model.GitCommitFileStat) cachedFileDiff {
+	wt := a.ActiveWorktree()
+	if wt == nil || hash == "" || file.Path == "" {
+		return cachedFileDiff{}
+	}
+	key := wt.Path + "|" + hash + "|" + file.Path
+	if cached, ok := a.commitFileDiffCache[key]; ok {
+		return cached
+	}
+	text, trunc := model.LoadGitCommitFileDiff(wt.Path, hash, file)
+	res := cachedFileDiff{content: text, lang: "diff", truncated: trunc}
+	a.commitFileDiffCache[key] = res
 	return res
 }
 
