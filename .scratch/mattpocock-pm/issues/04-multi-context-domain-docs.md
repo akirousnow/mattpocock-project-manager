@@ -4,9 +4,13 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] A map with a reference-style link loads that context's glossary and its sibling ADRs.
-- [ ] A map with inline links keeps working.
-- [ ] Editing a linked glossary or ADR outside the app is reflected after refresh.
-- [ ] The full suite stays green.
+- [x] A map with a reference-style link loads that context's glossary and its sibling ADRs.
+- [x] A map with inline links keeps working.
+- [x] Editing a linked glossary or ADR outside the app is reflected after refresh.
+- [x] The full suite stays green.
+
+## Comments
+
+Resolved on `feat/reader-fidelity` by merge `19a50bf` (work commit `76afe13`), plus the code-review fix `a549a21`. Verification: `go test ./...`, `CGO_ENABLED=0 go build ./...`, and `go vet ./...` pass; the original review checks and the targeted regression tests pass.
