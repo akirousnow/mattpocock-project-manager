@@ -11,12 +11,14 @@ import (
 )
 
 var (
-	reFilePrefix  = regexp.MustCompile(`^(\d+)-(.*)$`)
-	reTitlePrefix = regexp.MustCompile(`^#?\s*0*(\d+)\s*[:：\-—]\s*(.+)$`)
-	reMDLink      = regexp.MustCompile(`\[([^\]]+)\]\(([^)]+)\)`)
-	reLeadingNum  = regexp.MustCompile(`^0*(\d+)\b`)
-	reBareNum     = regexp.MustCompile(`#?0*(\d+)`)
-	reChecklist   = regexp.MustCompile(`^\s*[-*+]\s+\[([ xX])\]\s+`)
+	reFilePrefix   = regexp.MustCompile(`^(\d+)-(.*)$`)
+	reTitlePrefix  = regexp.MustCompile(`^#?\s*0*(\d+)\s*[:：\-—]\s*(.+)$`)
+	reMDLink       = regexp.MustCompile(`\[([^\]]+)\]\(([^)]+)\)`)
+	reMDLinkRefDef = regexp.MustCompile(`(?m)^ {0,3}\[([^\]]+)\]:[ \t]*(?:<([^>]+)>|(\S+))`)
+	reMDLinkRef    = regexp.MustCompile(`\[([^\]]+)\]\[([^\]]*)\]`)
+	reLeadingNum   = regexp.MustCompile(`^0*(\d+)\b`)
+	reBareNum      = regexp.MustCompile(`#?0*(\d+)`)
+	reChecklist    = regexp.MustCompile(`^\s*[-*+]\s+\[([ xX])\]\s+`)
 )
 
 func ParseTriageLabels(content string) map[string]string {

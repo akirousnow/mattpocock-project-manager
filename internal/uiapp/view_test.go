@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -123,6 +124,63 @@ func TestHeadlessUIWorkflow(t *testing.T) {
 	if eff.Stats.Resolved != 2 || eff.Stats.Frontier != 1 || eff.Stats.Blocked != 0 {
 		t.Fatalf("expected #03 unblocked into Frontier after #02 resolved, got %+v", eff.Stats)
 	}
+}
+
+func TestRefreshTracksReferenceStyleDomainDocs(t *testing.T) {
+	dir := t.TempDir()
+	proj := filepath.Join(dir, "multi-context")
+	writeFile(t, filepath.Join(proj, "docs", "agents", "issue-tracker.md"), "# Issue tracker: Local Markdown\n")
+	writeFile(t, filepath.Join(proj, "GLOSSARY-MAP.md"), "# Glossary Map\n\n## Contexts\n\n- [Ordering][ordering]: customer orders\n\n[ordering]: ./src/ordering/GLOSSARY.md\n")
+	glossaryPath := filepath.Join(proj, "src", "ordering", "GLOSSARY.md")
+	adrPath := filepath.Join(proj, "src", "ordering", "docs", "adr", "0001-order.md")
+	writeFile(t, glossaryPath, "# Ordering\n\n**Order**: A customer order.\n")
+	writeFile(t, adrPath, "# Order choice\n\nWe picked the write model.\n")
+
+	app := New(Options{ConfigPath: filepath.Join(dir, "config.json"), InitialPath: proj})
+	p := app.ActiveProject()
+	if p == nil {
+		t.Fatal("expected active project")
+	}
+	if len(p.Glossaries) != 2 {
+		t.Fatalf("expected map + ordering glossary, got %+v", p.Glossaries)
+	}
+	if len(p.ADRs) != 1 || p.ADRs[0].RelPath != "src/ordering/docs/adr/0001-order.md" {
+		t.Fatalf("expected ordering ADR, got %+v", p.ADRs)
+	}
+
+	writeFile(t, glossaryPath, "# Ordering\n\n**Order**: A customer order.\n\n**Invoice**: A bill.\n")
+	if !app.RefreshActiveIfChanged() {
+		t.Fatal("expected refresh to notice the edited context glossary")
+	}
+	if !glossaryContent(app.ActiveProject(), "**Invoice**: A bill.") {
+		t.Fatalf("refreshed project still shows the stale glossary: %+v", app.ActiveProject().Glossaries)
+	}
+
+	writeFile(t, adrPath, "# Order choice\n\nWe picked the write model.\n\n## Status\n\nAccepted.\n")
+	if !app.RefreshActiveIfChanged() {
+		t.Fatal("expected refresh to notice the edited context ADR")
+	}
+	if !adrContent(app.ActiveProject(), "Accepted.") {
+		t.Fatalf("refreshed project still shows the stale ADR: %+v", app.ActiveProject().ADRs)
+	}
+}
+
+func glossaryContent(p *model.Project, want string) bool {
+	for _, doc := range p.Glossaries {
+		if strings.Contains(doc.Content, want) {
+			return true
+		}
+	}
+	return false
+}
+
+func adrContent(p *model.Project, want string) bool {
+	for _, doc := range p.ADRs {
+		if strings.Contains(doc.Content, want) {
+			return true
+		}
+	}
+	return false
 }
 
 func TestHeadlessRenderMyGoAppDemoReadOnly(t *testing.T) {
