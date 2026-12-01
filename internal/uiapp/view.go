@@ -17,7 +17,7 @@ import (
 	"mattpocock-pm/internal/model"
 )
 
-var tabLabels = []string{"Tickets", "Map", "Spec", "Glossary", "ADRs"}
+var tabLabels = []string{"Tickets", "Map", "Spec", "Glossary", "ADRs", "Git"}
 
 func (a *App) View(c *ui.Context) {
 	theme.Apply(c)
@@ -72,6 +72,28 @@ func (a *App) topBar(c *ui.Context, tk *theme.Tokens) {
 						Color:   display.TagGray,
 						Size:    theme.Small,
 					})
+				}
+				if p.IsGit && p.GitBranch != "" {
+					branchLabel := p.GitBranch
+					if p.WorktreeCount > 1 {
+						branchLabel = fmt.Sprintf("%s · %d wt", p.GitBranch, p.WorktreeCount)
+					}
+					brBtn := ui.ButtonBase(c.Key("top-git")).Label(branchLabel).Row().Height(22).PaddingX(7).Gap(4).
+						AlignItems(ui.Center).Radius(tk.BorderRadiusSM).Cursor(ui.CursorPointer)
+					if a.ActiveTab == TabGit {
+						brBtn.Background(tk.FillSecondary).TextColor(tk.Text)
+					} else if brBtn.Hovered() {
+						brBtn.Background(tk.FillTertiary).TextColor(tk.Text)
+					} else {
+						brBtn.Background(tk.FillQuaternary).TextColor(tk.TextSecondary)
+					}
+					brBtn.Children(func() {
+						ui.Icon(c, lucide.GitBranch()).FontSize(12).Shrink(0)
+						ui.Text(c, branchLabel).FontSize(11).MaxWidth(150).SingleLine().Ellipsis("…")
+					})
+					if brBtn.Clicked() {
+						a.SetTab(TabGit)
+					}
 				}
 			}
 		})
@@ -287,6 +309,7 @@ func (a *App) workspaceArea(c *ui.Context, tk *theme.Tokens) {
 
 	showMiddle := a.ActiveTab == TabTickets ||
 		a.ActiveTab == TabADRs ||
+		a.ActiveTab == TabGit ||
 		(a.ActiveTab == TabGlossary && len(p.Glossaries) > 1)
 
 	ui.Row(c).Grow(1).Basis(0).MinWidth(0).AlignItems(ui.Stretch).Children(func() {
@@ -299,7 +322,11 @@ func (a *App) workspaceArea(c *ui.Context, tk *theme.Tokens) {
 }
 
 func (a *App) middlePane(c *ui.Context, tk *theme.Tokens, p *model.Project) {
-	pane := ui.Column(c).Width(332).Shrink(0).Background(tk.BgContainerSecondary).AlignItems(ui.Stretch)
+	width := float32(332)
+	if a.ActiveTab == TabGit {
+		width = 360
+	}
+	pane := ui.Column(c).Width(width).Shrink(0).Background(tk.BgContainerSecondary).AlignItems(ui.Stretch)
 	pane.Children(func() {
 		switch a.ActiveTab {
 		case TabTickets:
@@ -308,6 +335,8 @@ func (a *App) middlePane(c *ui.Context, tk *theme.Tokens, p *model.Project) {
 			a.adrListPane(c, tk, p)
 		case TabGlossary:
 			a.glossaryListPane(c, tk, p)
+		case TabGit:
+			a.gitMiddlePane(c, tk)
 		}
 	})
 }
@@ -592,6 +621,8 @@ func (a *App) detailPane(c *ui.Context, tk *theme.Tokens, p *model.Project) {
 				return
 			}
 			a.docDetailView(c, tk, doc, false)
+		case TabGit:
+			a.gitDetailPane(c, tk)
 		}
 	})
 }

@@ -101,6 +101,12 @@ func LoadProject(rootDir string) Project {
 	}
 
 	p.Signature = DirSignature(absRoot)
+
+	if gitDir := resolveGitDir(absRoot); gitDir != "" {
+		p.IsGit = true
+		p.GitBranch = readHeadBranchFast(gitDir)
+		p.WorktreeCount = countWorktreesFast(gitDir)
+	}
 	return p
 }
 
@@ -159,7 +165,55 @@ func DirSignature(rootDir string) string {
 		}
 	}
 
+	// Lightweight read-only Git metadata stat for branch/commit/worktree change detection.
+	if gitDir := resolveGitDir(rootDir); gitDir != "" {
+		record(filepath.Join(gitDir, "HEAD"))
+		record(filepath.Join(gitDir, "index"))
+		record(filepath.Join(gitDir, "packed-refs"))
+		if heads, err := os.ReadDir(filepath.Join(gitDir, "refs", "heads")); err == nil {
+			for _, e := range heads {
+				record(filepath.Join(gitDir, "refs", "heads", e.Name()))
+			}
+		}
+		if wts, err := os.ReadDir(filepath.Join(gitDir, "worktrees")); err == nil {
+			for _, e := range wts {
+				if e.IsDir() {
+					record(filepath.Join(gitDir, "worktrees", e.Name(), "HEAD"))
+					record(filepath.Join(gitDir, "worktrees", e.Name(), "index"))
+				}
+			}
+		}
+	}
+
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func readHeadBranchFast(gitDir string) string {
+	data, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(data))
+	if strings.HasPrefix(line, "ref:") {
+		ref := strings.TrimSpace(strings.TrimPrefix(line, "ref:"))
+		return strings.TrimPrefix(ref, "refs/heads/")
+	}
+	if len(line) >= 7 {
+		return line[:7]
+	}
+	return line
+}
+
+func countWorktreesFast(gitDir string) int {
+	count := 1
+	if entries, err := os.ReadDir(filepath.Join(gitDir, "worktrees")); err == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				count++
+			}
+		}
+	}
+	return count
 }
 
 func loadEfforts(projectRoot, scratchDir string, triageMap map[string]string) []Effort {

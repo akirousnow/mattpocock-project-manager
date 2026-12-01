@@ -18,7 +18,22 @@ const (
 	TabSpec
 	TabGlossary
 	TabADRs
+	TabGit
 )
+
+type GitSubView int
+
+const (
+	GitViewLogs GitSubView = iota
+	GitViewStatus
+	GitViewBranches
+)
+
+type cachedFileDiff struct {
+	content   string
+	lang      string
+	truncated bool
+}
 
 type FilterKind int
 
@@ -66,15 +81,34 @@ type App struct {
 	ListScroll   ui.ScrollState
 	DetailScroll ui.ScrollState
 	PendingToast string
+
+	// Read-only Git & Worktree state (lazy-loaded per active Project).
+	GitRepo              model.GitRepo
+	gitLoadedRoot        string
+	gitLoadedSig         string
+	SelectedWorktreePath string
+	GitSubView           GitSubView
+	GitLogRef            string // "" = worktree HEAD, "--all" = all refs, or branch name
+	GitSearchQuery       string
+	GitCommits           []model.GitCommit
+	SelectedCommitHash   string
+	SelectedBranchName   string
+	SelectedChangePath   string
+	GitShowDiff          bool
+	commitDetailCache    map[string]model.GitCommitDetail
+	fileDiffCache        map[string]cachedFileDiff
 }
 
 func New(opts Options) *App {
 	cfg, _ := config.Load(opts.ConfigPath)
 	a := &App{
-		cfgPath:        opts.ConfigPath,
-		cfg:            cfg,
-		services:       opts.Services,
-		ephemeralPaths: make(map[string]bool),
+		cfgPath:           opts.ConfigPath,
+		cfg:               cfg,
+		services:          opts.Services,
+		ephemeralPaths:    make(map[string]bool),
+		GitShowDiff:       true,
+		commitDetailCache: make(map[string]model.GitCommitDetail),
+		fileDiffCache:     make(map[string]cachedFileDiff),
 	}
 
 	paths := slices.Clone(cfg.Projects)
@@ -270,6 +304,10 @@ func (a *App) SelectProject(root string) {
 	} else {
 		a.SelectedADRID = ""
 	}
+	a.resetGitState()
+	if a.ActiveTab == TabGit {
+		a.EnsureGitLoaded()
+	}
 }
 
 func (a *App) SelectEffort(slug string) {
@@ -345,6 +383,9 @@ func (a *App) SetTab(tab ViewTab) {
 	a.ActiveTab = tab
 	a.LinkedDoc = nil
 	a.DetailScroll = ui.ScrollState{}
+	if tab == TabGit {
+		a.EnsureGitLoaded()
+	}
 }
 
 func (a *App) SetFilter(f FilterKind) {
@@ -451,6 +492,10 @@ func (a *App) ReloadAll() {
 		a.Projects[i] = model.LoadProject(a.Projects[i].Root)
 	}
 	a.reconcileSelection()
+	a.invalidateGitCache()
+	if a.ActiveTab == TabGit {
+		a.EnsureGitLoaded()
+	}
 }
 
 // RefreshActiveIfChanged performs a lightweight read-only mtime signature check on
@@ -467,6 +512,10 @@ func (a *App) RefreshActiveIfChanged() bool {
 	}
 	a.Projects[idx] = model.LoadProject(root)
 	a.reconcileSelection()
+	a.invalidateGitCache()
+	if a.ActiveTab == TabGit {
+		a.EnsureGitLoaded()
+	}
 	return true
 }
 
@@ -589,4 +638,257 @@ func (a *App) projectIndex(root string) int {
 		}
 	}
 	return -1
+}
+
+func (a *App) resetGitState() {
+	a.GitRepo = model.GitRepo{}
+	a.gitLoadedRoot = ""
+	a.gitLoadedSig = ""
+	a.SelectedWorktreePath = ""
+	a.GitLogRef = ""
+	a.GitSearchQuery = ""
+	a.GitCommits = nil
+	a.SelectedCommitHash = ""
+	a.SelectedBranchName = ""
+	a.SelectedChangePath = ""
+	clear(a.commitDetailCache)
+	clear(a.fileDiffCache)
+}
+
+func (a *App) invalidateGitCache() {
+	a.gitLoadedSig = ""
+	clear(a.commitDetailCache)
+	clear(a.fileDiffCache)
+}
+
+func (a *App) EnsureGitLoaded() {
+	p := a.ActiveProject()
+	if p == nil || p.Missing {
+		a.resetGitState()
+		return
+	}
+	if a.gitLoadedRoot == p.Root && a.gitLoadedSig == p.Signature {
+		return
+	}
+
+	prevWT := a.SelectedWorktreePath
+	prevCommit := a.SelectedCommitHash
+	prevChange := a.SelectedChangePath
+
+	a.GitRepo = model.LoadGitRepo(p.Root)
+	a.gitLoadedRoot = p.Root
+	a.gitLoadedSig = p.Signature
+	clear(a.commitDetailCache)
+	clear(a.fileDiffCache)
+
+	if !a.GitRepo.IsGit || len(a.GitRepo.Worktrees) == 0 {
+		a.SelectedWorktreePath = ""
+		a.GitCommits = nil
+		a.SelectedCommitHash = ""
+		a.SelectedChangePath = ""
+		return
+	}
+
+	selectedWT := a.GitRepo.Worktrees[0].Path
+	for _, wt := range a.GitRepo.Worktrees {
+		if wt.Path == prevWT {
+			selectedWT = wt.Path
+			break
+		}
+	}
+	a.SelectedWorktreePath = selectedWT
+	a.reloadGitLog(prevCommit)
+	a.reconcileGitChange(prevChange)
+}
+
+func (a *App) ActiveWorktree() *model.GitWorktree {
+	if !a.GitRepo.IsGit || len(a.GitRepo.Worktrees) == 0 {
+		return nil
+	}
+	for i := range a.GitRepo.Worktrees {
+		if a.GitRepo.Worktrees[i].Path == a.SelectedWorktreePath {
+			return &a.GitRepo.Worktrees[i]
+		}
+	}
+	return &a.GitRepo.Worktrees[0]
+}
+
+func (a *App) SelectWorktree(path string) {
+	if a.SelectedWorktreePath == path && a.GitLogRef == "" {
+		return
+	}
+	a.SelectedWorktreePath = path
+	a.GitLogRef = ""
+	a.SelectedBranchName = ""
+	a.DetailScroll = ui.ScrollState{}
+	a.ListScroll = ui.ScrollState{}
+	a.reloadGitLog("")
+	a.reconcileGitChange("")
+}
+
+func (a *App) SetGitSubView(v GitSubView) {
+	if a.GitSubView == v {
+		return
+	}
+	a.GitSubView = v
+	a.ListScroll = ui.ScrollState{}
+	a.DetailScroll = ui.ScrollState{}
+	if v == GitViewStatus {
+		a.reconcileGitChange(a.SelectedChangePath)
+	}
+}
+
+func (a *App) SetGitLogRef(ref string) {
+	if a.GitLogRef == ref {
+		return
+	}
+	a.GitLogRef = ref
+	a.DetailScroll = ui.ScrollState{}
+	a.ListScroll = ui.ScrollState{}
+	a.reloadGitLog("")
+}
+
+func (a *App) SelectBranch(br model.GitBranch) {
+	a.SelectedBranchName = br.Name
+	a.SelectedCommitHash = br.ShortHash
+	a.DetailScroll = ui.ScrollState{}
+}
+
+func (a *App) OpenBranchLogs(branchName string) {
+	a.SelectedBranchName = branchName
+	a.GitSubView = GitViewLogs
+	a.GitLogRef = branchName
+	a.DetailScroll = ui.ScrollState{}
+	a.ListScroll = ui.ScrollState{}
+	a.reloadGitLog("")
+}
+
+func (a *App) SelectCommit(hash string) {
+	if hash == "" {
+		return
+	}
+	a.SelectedCommitHash = hash
+	a.DetailScroll = ui.ScrollState{}
+}
+
+func (a *App) SelectChange(path string) {
+	a.SelectedChangePath = path
+	a.DetailScroll = ui.ScrollState{}
+}
+
+func (a *App) ActiveChange() *model.GitFileStatus {
+	wt := a.ActiveWorktree()
+	if wt == nil || len(wt.Changes) == 0 {
+		return nil
+	}
+	for i := range wt.Changes {
+		if wt.Changes[i].Path == a.SelectedChangePath {
+			return &wt.Changes[i]
+		}
+	}
+	return &wt.Changes[0]
+}
+
+func (a *App) ActiveCommitDetail() (model.GitCommitDetail, bool) {
+	wt := a.ActiveWorktree()
+	if wt == nil || a.SelectedCommitHash == "" {
+		return model.GitCommitDetail{}, false
+	}
+	key := wt.Path + "|" + a.SelectedCommitHash
+	if detail, ok := a.commitDetailCache[key]; ok {
+		return detail, true
+	}
+	detail, err := model.LoadGitCommitDetail(wt.Path, a.SelectedCommitHash)
+	if err != nil {
+		return model.GitCommitDetail{}, false
+	}
+	a.commitDetailCache[key] = detail
+	return detail, true
+}
+
+func (a *App) ActiveFileDiff(ch model.GitFileStatus) cachedFileDiff {
+	wt := a.ActiveWorktree()
+	if wt == nil {
+		return cachedFileDiff{}
+	}
+	key := wt.Path + "|" + ch.Code + "|" + ch.Path
+	if cached, ok := a.fileDiffCache[key]; ok {
+		return cached
+	}
+	text, lang, trunc := model.LoadGitFileDiff(wt.Path, ch)
+	res := cachedFileDiff{content: text, lang: lang, truncated: trunc}
+	a.fileDiffCache[key] = res
+	return res
+}
+
+func (a *App) FilteredGitCommits() []model.GitCommit {
+	q := strings.ToLower(strings.TrimSpace(a.GitSearchQuery))
+	if q == "" {
+		return a.GitCommits
+	}
+	out := make([]model.GitCommit, 0, len(a.GitCommits))
+	for _, cm := range a.GitCommits {
+		if strings.Contains(strings.ToLower(cm.ShortHash), q) ||
+			strings.Contains(strings.ToLower(cm.Hash), q) ||
+			strings.Contains(strings.ToLower(cm.Subject), q) ||
+			strings.Contains(strings.ToLower(cm.Author), q) ||
+			strings.Contains(strings.ToLower(strings.Join(cm.Refs, " ")), q) {
+			out = append(out, cm)
+		}
+	}
+	return out
+}
+
+func (a *App) FilteredGitBranches() []model.GitBranch {
+	q := strings.ToLower(strings.TrimSpace(a.GitSearchQuery))
+	if q == "" {
+		return a.GitRepo.Branches
+	}
+	out := make([]model.GitBranch, 0, len(a.GitRepo.Branches))
+	for _, br := range a.GitRepo.Branches {
+		if strings.Contains(strings.ToLower(br.Name), q) ||
+			strings.Contains(strings.ToLower(br.Subject), q) ||
+			strings.Contains(strings.ToLower(br.ShortHash), q) {
+			out = append(out, br)
+		}
+	}
+	return out
+}
+
+func (a *App) reloadGitLog(preferHash string) {
+	wt := a.ActiveWorktree()
+	if wt == nil {
+		a.GitCommits = nil
+		a.SelectedCommitHash = ""
+		return
+	}
+	a.GitCommits = model.LoadGitLog(wt.Path, a.GitLogRef, 80)
+	if len(a.GitCommits) == 0 {
+		a.SelectedCommitHash = ""
+		return
+	}
+	if preferHash != "" {
+		for _, cm := range a.GitCommits {
+			if cm.Hash == preferHash || cm.ShortHash == preferHash {
+				a.SelectedCommitHash = cm.Hash
+				return
+			}
+		}
+	}
+	a.SelectedCommitHash = a.GitCommits[0].Hash
+}
+
+func (a *App) reconcileGitChange(preferPath string) {
+	wt := a.ActiveWorktree()
+	if wt == nil || len(wt.Changes) == 0 {
+		a.SelectedChangePath = ""
+		return
+	}
+	for _, ch := range wt.Changes {
+		if ch.Path == preferPath {
+			a.SelectedChangePath = ch.Path
+			return
+		}
+	}
+	a.SelectedChangePath = wt.Changes[0].Path
 }

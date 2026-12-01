@@ -4,6 +4,7 @@ import (
 	"image"
 	"image/png"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -142,7 +143,7 @@ func TestHeadlessRenderMyGoAppDemoReadOnly(t *testing.T) {
 		app.SetFilter(f)
 		tt.Frame()
 	}
-	for _, tab := range []ViewTab{TabMap, TabSpec, TabGlossary, TabADRs, TabTickets} {
+	for _, tab := range []ViewTab{TabMap, TabSpec, TabGlossary, TabADRs, TabGit, TabTickets} {
 		app.SetTab(tab)
 		tt.Frame()
 	}
@@ -155,10 +156,90 @@ func TestHeadlessRenderMyGoAppDemoReadOnly(t *testing.T) {
 		tt.Frame()
 		dumpPNG(t, filepath.Join(dumpDir, "demo-light-tickets.png"), tt.Image())
 
-		tt.SetDark(true)
-		app.SetTab(TabADRs)
+		app.SetTab(TabGit)
+		app.SetGitSubView(GitViewLogs)
+		tt.SetDark(false)
 		tt.Frame()
-		dumpPNG(t, filepath.Join(dumpDir, "demo-dark-adrs.png"), tt.Image())
+		dumpPNG(t, filepath.Join(dumpDir, "demo-light-git-logs.png"), tt.Image())
+
+		app.SetGitSubView(GitViewBranches)
+		tt.SetDark(true)
+		tt.Frame()
+		dumpPNG(t, filepath.Join(dumpDir, "demo-dark-git-branches.png"), tt.Image())
+	}
+}
+
+func TestHeadlessGitWorktreesUI(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not found")
+	}
+
+	base := t.TempDir()
+	mainRepo := filepath.Join(base, "proj-git")
+	wtDir := filepath.Join(base, "proj-git-wt")
+
+	runGitTest(t, base, "init", mainRepo)
+	runGitTest(t, mainRepo, "config", "user.name", "Tester")
+	runGitTest(t, mainRepo, "config", "user.email", "tester@example.com")
+	writeFile(t, filepath.Join(mainRepo, "docs", "agents", "issue-tracker.md"), "# Issue tracker: Local Markdown\n")
+	writeFile(t, filepath.Join(mainRepo, "app.go"), "package main\n")
+	runGitTest(t, mainRepo, "add", ".")
+	runGitTest(t, mainRepo, "commit", "-m", "feat: bootstrap")
+	writeFile(t, filepath.Join(mainRepo, "app.go"), "package main\n\nfunc main() {}\n")
+	runGitTest(t, mainRepo, "add", "app.go")
+	runGitTest(t, mainRepo, "commit", "-m", "feat: add main")
+
+	runGitTest(t, mainRepo, "worktree", "add", "-b", "feat/worktree-demo", wtDir)
+	writeFile(t, filepath.Join(wtDir, "app.go"), "package main\n\nfunc main() { println(\"hi\") }\n")
+
+	app := New(Options{InitialPath: mainRepo})
+	tt := ui.NewTester(app.View, 1280, 820)
+	tt.Frame()
+
+	// Switch to Git tab via top segmented bar.
+	app.SetTab(TabGit)
+	tt.Frame()
+	if !app.GitRepo.IsGit || len(app.GitRepo.Worktrees) != 2 {
+		t.Fatalf("expected 2 worktrees loaded, got %+v", app.GitRepo)
+	}
+	if !tt.HasText("Worktrees") || !tt.HasText("feat/worktree-demo") || !tt.HasText("feat: add main") {
+		t.Fatalf("expected git worktree and commit texts visible")
+	}
+
+	// Click linked worktree, then switch to Status to view dirty diff.
+	if err := tt.Click("feat/worktree-demo"); err != nil {
+		t.Fatalf("click linked worktree: %v", err)
+	}
+	tt.Frame()
+	if app.SelectedWorktreePath != wtDir {
+		t.Fatalf("expected selected worktree %q, got %q", wtDir, app.SelectedWorktreePath)
+	}
+
+	if err := tt.Click("Status"); err != nil {
+		t.Fatalf("click Status chip: %v", err)
+	}
+	tt.Frame()
+	if ch := app.ActiveChange(); ch == nil || ch.Path != "app.go" {
+		t.Fatalf("expected dirty app.go selected, got %+v", ch)
+	}
+
+	// Switch to Branches and open branch logs.
+	if err := tt.Click("Branches"); err != nil {
+		t.Fatalf("click Branches chip: %v", err)
+	}
+	tt.Frame()
+	app.OpenBranchLogs("feat/worktree-demo")
+	tt.Frame()
+	if app.GitSubView != GitViewLogs || app.GitLogRef != "feat/worktree-demo" {
+		t.Fatalf("unexpected branch log state: view=%v ref=%q", app.GitSubView, app.GitLogRef)
+	}
+}
+
+func runGitTest(t *testing.T, dir string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, string(out))
 	}
 }
 

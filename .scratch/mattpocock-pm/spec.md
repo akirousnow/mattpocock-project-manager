@@ -27,4 +27,5 @@ See [GLOSSARY.md](../../GLOSSARY.md), [ADR-0001](../../docs/adr/0001-pure-native
    - Native OS title bar; follow system Light/Dark theme with persisted Light/Dark toggle.
    - Three-pane master-detail layout: left **Project**/**Effort** navigation, middle list pane (`Tickets` with 5 filter chips `All`/`Frontier`/`Blocked`/`In Progress`/`Resolved` + search, `ADRs`, or multi-context `Glossary`), right detail pane with `lobe-mygo` `pkg/markdown` rendering and `Raw` source toggle.
    - Clickable `Blocked by` / `Blocks` navigation chips, in-app relative `.md` link navigation with Back button, external URL opening, and one-click `Copy Path`.
-   - Refresh via button/`Ctrl+R`/`F5`, window focus, and lightweight 2-second `mtime` signature polling.
+   - Read-only `Git` tab: worktree selector (branch, main/locked/prunable flags, dirty count), commit `Logs` (`HEAD` / `All Refs` / branch filter, search, clickable parent commits, file numstat, syntax-highlighted diff), working-tree `Status` file diffs, and `Branches` browser (all via `git --no-optional-locks`).
+   - Refresh via button/`Ctrl+R`/`F5`, window focus, and lightweight 2-second `mtime` signature polling (including `.git` refs/worktree HEADs).

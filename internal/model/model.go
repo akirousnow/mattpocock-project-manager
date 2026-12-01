@@ -82,16 +82,19 @@ type Effort struct {
 }
 
 type Project struct {
-	Name         string
-	Root         string
-	Missing      bool
-	Tracker      TrackerKind
-	TriageLabels map[string]string // lowercased tracker label -> canonical role
-	Efforts      []Effort
-	Glossaries   []DomainDoc
-	ADRs         []DomainDoc
-	Stats        EffortStats
-	Signature    string
+	Name          string
+	Root          string
+	Missing       bool
+	Tracker       TrackerKind
+	TriageLabels  map[string]string // lowercased tracker label -> canonical role
+	Efforts       []Effort
+	Glossaries    []DomainDoc
+	ADRs          []DomainDoc
+	Stats         EffortStats
+	Signature     string
+	IsGit         bool
+	GitBranch     string
+	WorktreeCount int
 }
 
 func (e *Effort) TicketByNumber(num int) (*Ticket, int) {
