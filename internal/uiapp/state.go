@@ -67,6 +67,16 @@ type Services struct {
 	Invalidate    func()
 }
 
+// navSnapshot captures a detail-pane location so Back can restore it.
+type navSnapshot struct {
+	tab        ViewTab
+	linkedDoc  *model.DomainDoc
+	glossaryID string
+	adrID      string
+	ticketNum  int
+	ticketPath string
+}
+
 type Options struct {
 	ConfigPath  string
 	InitialPath string
@@ -91,6 +101,7 @@ type App struct {
 	SelectedGlossaryID string
 	SelectedADRID      string
 	LinkedDoc          *model.DomainDoc
+	navStack           []navSnapshot
 	RawMode            bool
 
 	ListScroll   ui.ScrollState
@@ -101,6 +112,8 @@ type App struct {
 	GitRepo              model.GitRepo
 	gitLoadedRoot        string
 	gitLoadedSig         string
+	refreshSigRoot       string
+	refreshSig           string
 	SelectedWorktreePath string
 	GitSubView           GitSubView
 	GitLogRef            string // "" = worktree HEAD, "--all" = all refs, or branch name
@@ -198,22 +211,52 @@ func (a *App) ActiveEffort() *model.Effort {
 	return &p.Efforts[0]
 }
 
+// ActiveTicket returns the selected Ticket only while the filtered list still shows
+// it, so the detail pane can never disagree with what the reader sees listed.
 func (a *App) ActiveTicket() *model.Ticket {
 	eff := a.ActiveEffort()
 	if eff == nil || len(eff.Tickets) == 0 {
 		return nil
 	}
+	var tk *model.Ticket
 	if a.SelectedTicketPath != "" {
-		if tk, _ := eff.TicketByPath(a.SelectedTicketPath); tk != nil {
-			return tk
+		tk, _ = eff.TicketByPath(a.SelectedTicketPath)
+	}
+	if tk == nil && a.SelectedTicketNum > 0 {
+		tk, _ = eff.TicketByNumber(a.SelectedTicketNum)
+	}
+	if tk == nil || !a.ticketVisible(*tk) {
+		return nil
+	}
+	return tk
+}
+
+func (a *App) ticketVisible(tk model.Ticket) bool {
+	for _, visible := range a.FilteredTickets() {
+		if visible.Path == tk.Path {
+			return true
 		}
 	}
-	if a.SelectedTicketNum > 0 {
-		if tk, _ := eff.TicketByNumber(a.SelectedTicketNum); tk != nil {
-			return tk
+	return false
+}
+
+// syncTicketSelection aligns the selection with the filtered and searched list. The
+// SearchBar writes SearchQuery directly, so this reconciles on every render.
+func (a *App) syncTicketSelection() {
+	filtered := a.FilteredTickets()
+	if len(filtered) == 0 {
+		a.SelectedTicketNum = 0
+		a.SelectedTicketPath = ""
+		return
+	}
+	for _, tk := range filtered {
+		if tk.Path == a.SelectedTicketPath {
+			return
 		}
 	}
-	return nil
+	a.SelectedTicketNum = filtered[0].Number
+	a.SelectedTicketPath = filtered[0].Path
+	a.DetailScroll = ui.ScrollState{}
 }
 
 func (a *App) ActiveGlossary() *model.DomainDoc {
@@ -296,6 +339,7 @@ func (a *App) SelectProject(root string) {
 	p := &a.Projects[idx]
 	a.SelectedProjectPath = p.Root
 	a.LinkedDoc = nil
+	a.navStack = nil
 	a.DetailScroll = ui.ScrollState{}
 	a.ListScroll = ui.ScrollState{}
 
@@ -343,6 +387,7 @@ func (a *App) SelectEffort(slug string) {
 func (a *App) selectEffortLocked(eff *model.Effort) {
 	a.SelectedEffortSlug = eff.Slug
 	a.LinkedDoc = nil
+	a.navStack = nil
 	a.DetailScroll = ui.ScrollState{}
 	a.ListScroll = ui.ScrollState{}
 	a.pickDefaultTicket(eff)
@@ -399,6 +444,7 @@ func (a *App) SetTab(tab ViewTab) {
 	}
 	a.ActiveTab = tab
 	a.LinkedDoc = nil
+	a.navStack = nil
 	a.DetailScroll = ui.ScrollState{}
 	if tab == TabGit {
 		a.EnsureGitLoaded()
@@ -411,21 +457,7 @@ func (a *App) SetFilter(f FilterKind) {
 	}
 	a.Filter = f
 	a.ListScroll = ui.ScrollState{}
-	filtered := a.FilteredTickets()
-	if len(filtered) > 0 {
-		found := false
-		for _, tk := range filtered {
-			if tk.Path == a.SelectedTicketPath {
-				found = true
-				break
-			}
-		}
-		if !found {
-			a.SelectedTicketNum = filtered[0].Number
-			a.SelectedTicketPath = filtered[0].Path
-			a.DetailScroll = ui.ScrollState{}
-		}
-	}
+	a.syncTicketSelection()
 }
 
 func (a *App) AddProjectDir(dir string) bool {
@@ -513,6 +545,10 @@ func (a *App) ReloadAll() {
 	if a.ActiveTab == TabGit {
 		a.EnsureGitLoaded()
 	}
+	if idx := a.projectIndex(a.SelectedProjectPath); idx >= 0 {
+		a.refreshSigRoot = a.Projects[idx].Root
+		a.refreshSig = a.refreshSignature(a.Projects[idx].Root)
+	}
 }
 
 // RefreshActiveIfChanged performs a lightweight read-only mtime signature check on
@@ -523,10 +559,12 @@ func (a *App) RefreshActiveIfChanged() bool {
 		return false
 	}
 	root := a.Projects[idx].Root
-	sig := model.DirSignature(root)
-	if sig == a.Projects[idx].Signature {
+	sig := a.refreshSignature(root)
+	if sig == a.refreshSig && a.refreshSigRoot == root {
 		return false
 	}
+	a.refreshSig = sig
+	a.refreshSigRoot = root
 	a.Projects[idx] = model.LoadProject(root)
 	a.reconcileSelection()
 	a.invalidateGitCache()
@@ -534,6 +572,16 @@ func (a *App) RefreshActiveIfChanged() bool {
 		a.EnsureGitLoaded()
 	}
 	return true
+}
+
+// refreshSignature stats the fixed metadata set plus any file the reader currently
+// has open, so an external edit to an open linked document is noticed by polling.
+func (a *App) refreshSignature(root string) string {
+	var extra []string
+	if a.LinkedDoc != nil && a.LinkedDoc.Path != "" {
+		extra = append(extra, a.LinkedDoc.Path)
+	}
+	return model.DirSignature(root, extra...)
 }
 
 func (a *App) reconcileSelection() {
@@ -546,6 +594,18 @@ func (a *App) reconcileSelection() {
 			a.LinkedDoc = updated
 		} else {
 			a.LinkedDoc = nil
+		}
+	}
+	// Keep documents recorded in the Back history current as well.
+	for i := range a.navStack {
+		prev := a.navStack[i].linkedDoc
+		if prev == nil {
+			continue
+		}
+		if updated, ok := model.ReadLocalDoc(p.Root, "", prev.RelPath); ok {
+			a.navStack[i].linkedDoc = updated
+		} else {
+			a.navStack[i].linkedDoc = nil
 		}
 	}
 	eff := a.ActiveEffort()
@@ -581,18 +641,25 @@ func (a *App) HandleMarkdownLink(currentFile, url string) {
 		return
 	}
 
+	// Remember where the reader was so Back can return there, including when the
+	// link opens a known Glossary, ADR, Spec, Map, or Ticket.
+	snap := a.currentNavSnapshot()
+
 	// Route to structured views if the target is a known Ticket or Domain Doc.
 	if eff := a.ActiveEffort(); eff != nil {
 		if tk, _ := eff.TicketByPath(doc.Path); tk != nil {
 			a.JumpToTicketNumber(tk.Number)
+			a.pushNav(snap)
 			return
 		}
 		if eff.MapDoc != nil && eff.MapDoc.Path == doc.Path {
 			a.SetTab(TabMap)
+			a.pushNav(snap)
 			return
 		}
 		if eff.SpecDoc != nil && eff.SpecDoc.Path == doc.Path {
 			a.SetTab(TabSpec)
+			a.pushNav(snap)
 			return
 		}
 	}
@@ -600,6 +667,7 @@ func (a *App) HandleMarkdownLink(currentFile, url string) {
 		if g.Path == doc.Path {
 			a.SelectedGlossaryID = g.ID
 			a.SetTab(TabGlossary)
+			a.pushNav(snap)
 			return
 		}
 	}
@@ -607,12 +675,68 @@ func (a *App) HandleMarkdownLink(currentFile, url string) {
 		if adr.Path == doc.Path {
 			a.SelectedADRID = adr.ID
 			a.SetTab(TabADRs)
+			a.pushNav(snap)
 			return
 		}
 	}
 
 	a.LinkedDoc = doc
 	a.DetailScroll = ui.ScrollState{}
+	a.pushNav(snap)
+}
+
+func (a *App) currentNavSnapshot() navSnapshot {
+	return navSnapshot{
+		tab:        a.ActiveTab,
+		linkedDoc:  a.LinkedDoc,
+		glossaryID: a.SelectedGlossaryID,
+		adrID:      a.SelectedADRID,
+		ticketNum:  a.SelectedTicketNum,
+		ticketPath: a.SelectedTicketPath,
+	}
+}
+
+// pushNav records where the reader was before a link navigation. Repeated links to
+// the same location are ignored so Back always moves.
+func (a *App) pushNav(snap navSnapshot) {
+	if snap.tab == a.ActiveTab {
+		current, previous := "", ""
+		if a.LinkedDoc != nil {
+			current = a.LinkedDoc.Path
+		}
+		if snap.linkedDoc != nil {
+			previous = snap.linkedDoc.Path
+		}
+		if current == previous {
+			return
+		}
+	}
+	a.navStack = append(a.navStack, snap)
+}
+
+// CanGoBack reports whether the detail pane has a previous location to return to.
+func (a *App) CanGoBack() bool {
+	return len(a.navStack) > 0
+}
+
+// GoBack restores the previous document or structured view.
+func (a *App) GoBack() bool {
+	if len(a.navStack) == 0 {
+		return false
+	}
+	snap := a.navStack[len(a.navStack)-1]
+	a.navStack = a.navStack[:len(a.navStack)-1]
+	a.ActiveTab = snap.tab
+	a.LinkedDoc = snap.linkedDoc
+	a.SelectedGlossaryID = snap.glossaryID
+	a.SelectedADRID = snap.adrID
+	a.SelectedTicketNum = snap.ticketNum
+	a.SelectedTicketPath = snap.ticketPath
+	a.DetailScroll = ui.ScrollState{}
+	if a.ActiveTab == TabGit {
+		a.EnsureGitLoaded()
+	}
+	return true
 }
 
 func (a *App) TriggerAddProject() {
@@ -719,6 +843,11 @@ func (a *App) EnsureGitLoaded() {
 	}
 	a.SelectedWorktreePath = selectedWT
 	a.reloadGitLog(prevCommit)
+	if a.GitSubView == GitViewBranches {
+		// The Branches list keeps a selected branch highlighted, so its tip stays
+		// the detail. In the Logs subview the reader's chosen commit wins.
+		a.restoreBranchSelection()
+	}
 	a.reconcileGitChange(prevChange)
 }
 
@@ -771,8 +900,33 @@ func (a *App) SetGitLogRef(ref string) {
 
 func (a *App) SelectBranch(br model.GitBranch) {
 	a.SelectedBranchName = br.Name
-	a.SelectedCommitHash = br.ShortHash
+	a.SelectedCommitHash = branchHash(br)
 	a.DetailScroll = ui.ScrollState{}
+}
+
+func branchHash(br model.GitBranch) string {
+	if br.FullHash != "" {
+		return br.FullHash
+	}
+	return br.ShortHash
+}
+
+// restoreBranchSelection keeps a selected branch's commit detail across a refresh
+// instead of falling back to the HEAD log's first commit.
+func (a *App) restoreBranchSelection() {
+	if a.SelectedBranchName == "" {
+		return
+	}
+	for _, br := range a.GitRepo.Branches {
+		if br.Name == a.SelectedBranchName {
+			if hash := branchHash(br); hash != "" {
+				a.SelectedCommitHash = hash
+			}
+			return
+		}
+	}
+	// The branch no longer exists; drop the stale selection.
+	a.SelectedBranchName = ""
 }
 
 func (a *App) OpenBranchLogs(branchName string) {

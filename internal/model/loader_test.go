@@ -122,6 +122,45 @@ func TestMultiContextDomainDocsAndDiscovery(t *testing.T) {
 	}
 }
 
+func TestReferenceStyleGlossaryMapLoadsEveryContext(t *testing.T) {
+	root := t.TempDir()
+	mustWrite(t, filepath.Join(root, "GLOSSARY-MAP.md"), `# Glossary Map
+
+## Contexts
+
+- [Ordering][ordering]: receives customer orders
+- [Billing][billing]: issues invoices
+
+[ordering]: ./src/ordering/GLOSSARY.md
+[billing]: ./src/billing/GLOSSARY.md
+`)
+	mustWrite(t, filepath.Join(root, "src", "ordering", "GLOSSARY.md"), "# Ordering\n\n**Order**: A customer order.\n")
+	mustWrite(t, filepath.Join(root, "src", "ordering", "docs", "adr", "0001-order.md"), "# Order choice\n")
+	mustWrite(t, filepath.Join(root, "src", "billing", "GLOSSARY.md"), "# Billing\n\n**Invoice**: A bill.\n")
+
+	p := LoadProject(root)
+
+	// The map itself plus both context glossaries.
+	if len(p.Glossaries) != 3 {
+		t.Fatalf("expected 3 glossaries (map + ordering + billing), got %d: %+v", len(p.Glossaries), p.Glossaries)
+	}
+	contexts := map[string]string{}
+	for _, doc := range p.Glossaries {
+		contexts[doc.Context] = doc.RelPath
+	}
+	if contexts["Ordering"] != "src/ordering/GLOSSARY.md" {
+		t.Fatalf("expected ordering glossary from reference link, got %q", contexts["Ordering"])
+	}
+	if contexts["Billing"] != "src/billing/GLOSSARY.md" {
+		t.Fatalf("expected billing glossary from reference link, got %q", contexts["Billing"])
+	}
+
+	// Sibling ADRs of the linked context load too.
+	if len(p.ADRs) != 1 || p.ADRs[0].Context != "Ordering" || p.ADRs[0].RelPath != "src/ordering/docs/adr/0001-order.md" {
+		t.Fatalf("expected the ordering ADR only, got %+v", p.ADRs)
+	}
+}
+
 func TestLoadRealMyGoAppReadOnly(t *testing.T) {
 	demoPath := "/home/yee/work/self/mygo-app"
 	if _, err := os.Stat(demoPath); err != nil {

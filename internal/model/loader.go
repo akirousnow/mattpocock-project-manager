@@ -111,8 +111,9 @@ func LoadProject(rootDir string) Project {
 }
 
 // DirSignature computes a lightweight, read-only signature over only the Matt Pocock
-// metadata/scratch/docs files so periodic polling never walks source trees.
-func DirSignature(rootDir string) string {
+// metadata/scratch/docs files so periodic polling never walks source trees. Extra files
+// (such as the open linked document) are stat'ed in addition to the fixed set.
+func DirSignature(rootDir string, extraFiles ...string) string {
 	h := sha256.New()
 	record := func(path string) {
 		info, err := os.Stat(path)
@@ -128,6 +129,11 @@ func DirSignature(rootDir string) string {
 	record(filepath.Join(rootDir, "docs", "agents", "issue-tracker.md"))
 	record(filepath.Join(rootDir, "docs", "agents", "triage-labels.md"))
 	record(filepath.Join(rootDir, "docs", "agents", "domain.md"))
+	for _, extra := range extraFiles {
+		if extra != "" {
+			record(extra)
+		}
+	}
 
 	recordDirMD := func(dir string) {
 		entries, err := os.ReadDir(dir)
@@ -170,10 +176,25 @@ func DirSignature(rootDir string) string {
 		record(filepath.Join(gitDir, "HEAD"))
 		record(filepath.Join(gitDir, "index"))
 		record(filepath.Join(gitDir, "packed-refs"))
-		if heads, err := os.ReadDir(filepath.Join(gitDir, "refs", "heads")); err == nil {
-			for _, e := range heads {
-				record(filepath.Join(gitDir, "refs", "heads", e.Name()))
+		// Refs nest (refs/heads/feature/team/foo). Ref files are tiny, so hash their
+		// content to notice a ref that moves within the same mtime tick.
+		_ = filepath.Walk(filepath.Join(gitDir, "refs"), func(path string, info os.FileInfo, err error) error {
+			if err != nil || info == nil || info.IsDir() {
+				return nil
 			}
+			data, readErr := os.ReadFile(path)
+			if readErr != nil {
+				return nil
+			}
+			rel, _ := filepath.Rel(rootDir, path)
+			fmt.Fprintf(h, "%s|%s\n", rel, strings.TrimSpace(string(data)))
+			return nil
+		})
+		// An unstaged worktree edit leaves the index untouched, so ask Git's own stat
+		// cache which tracked files differ from the index. One bounded process; it
+		// never scans untracked files or the source tree.
+		if out, err := runGitReadOnly(rootDir, "diff-files", "--name-only", "-z"); err == nil && out != "" {
+			fmt.Fprintf(h, "diff-files|%s\n", out)
 		}
 		if wts, err := os.ReadDir(filepath.Join(gitDir, "worktrees")); err == nil {
 			for _, e := range wts {
@@ -334,23 +355,85 @@ func loadDomainDocs(projectRoot string) (glossaries []DomainDoc, adrs []DomainDo
 }
 
 func parseGlossaryMapLinks(projectRoot, content string) []glossaryMapEntry {
+	defs := make(map[string]string)
+	for _, m := range reMDLinkRefDef.FindAllStringSubmatch(content, -1) {
+		target := m[2]
+		if target == "" {
+			target = m[3]
+		}
+		key := normalizeRefLabel(m[1])
+		if key == "" {
+			continue
+		}
+		if _, ok := defs[key]; !ok {
+			defs[key] = target
+		}
+	}
+
+	type linkMatch struct {
+		start  int
+		label  string
+		target string
+	}
+	var matches []linkMatch
+	for _, m := range reMDLink.FindAllStringSubmatchIndex(content, -1) {
+		matches = append(matches, linkMatch{
+			start:  m[0],
+			label:  content[m[2]:m[3]],
+			target: content[m[4]:m[5]],
+		})
+	}
+	for _, m := range reMDLinkRef.FindAllStringSubmatchIndex(content, -1) {
+		label := content[m[2]:m[3]]
+		key := normalizeRefLabel(content[m[4]:m[5]])
+		if key == "" {
+			key = normalizeRefLabel(label)
+		}
+		target, ok := defs[key]
+		if !ok {
+			continue
+		}
+		matches = append(matches, linkMatch{start: m[0], label: label, target: target})
+	}
+	sort.SliceStable(matches, func(i, j int) bool { return matches[i].start < matches[j].start })
+
 	var out []glossaryMapEntry
-	for _, m := range reMDLink.FindAllStringSubmatch(content, -1) {
-		label := strings.TrimSpace(m[1])
-		target := strings.TrimSpace(m[2])
-		if target == "" || strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
+	for _, m := range matches {
+		abs, ok := resolveGlossaryMapTarget(projectRoot, m.target)
+		if !ok {
 			continue
 		}
-		if idx := strings.IndexByte(target, '#'); idx >= 0 {
-			target = target[:idx]
-		}
-		abs := filepath.Clean(filepath.Join(projectRoot, filepath.FromSlash(target)))
-		if !isWithinRoot(projectRoot, abs) || !strings.HasSuffix(strings.ToLower(abs), ".md") {
-			continue
-		}
-		out = append(out, glossaryMapEntry{context: label, path: abs})
+		out = append(out, glossaryMapEntry{context: strings.TrimSpace(m.label), path: abs})
 	}
 	return out
+}
+
+// resolveGlossaryMapTarget turns a Markdown link target into an absolute Markdown
+// path inside projectRoot. External links and non-Markdown targets are rejected.
+func resolveGlossaryMapTarget(projectRoot, target string) (string, bool) {
+	target = strings.TrimSpace(target)
+	if target == "" ||
+		strings.HasPrefix(target, "http://") ||
+		strings.HasPrefix(target, "https://") ||
+		strings.HasPrefix(target, "mailto:") {
+		return "", false
+	}
+	if idx := strings.IndexByte(target, '#'); idx >= 0 {
+		target = target[:idx]
+	}
+	if target == "" || !strings.HasSuffix(strings.ToLower(target), ".md") {
+		return "", false
+	}
+	abs := filepath.Clean(filepath.Join(projectRoot, filepath.FromSlash(target)))
+	if !isWithinRoot(projectRoot, abs) {
+		return "", false
+	}
+	return abs, true
+}
+
+// normalizeRefLabel folds a Markdown reference label the way CommonMark does.
+func normalizeRefLabel(label string) string {
+	return strings.ToLower(strings.Join(strings.Fields(label), " "))
 }
 
 func loadSingleDoc(projectRoot, fullPath, ctx string) *DomainDoc {

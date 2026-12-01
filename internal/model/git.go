@@ -19,10 +19,11 @@ const (
 )
 
 type GitFileStatus struct {
-	Code   string
-	Path   string
-	Staged bool
-	Kind   string // modified | added | deleted | renamed | untracked | conflict
+	Code    string
+	Path    string
+	OldPath string // non-empty for renames and copies
+	Staged  bool
+	Kind    string // modified | added | deleted | renamed | untracked | conflict
 }
 
 type GitWorktree struct {
@@ -44,6 +45,7 @@ type GitWorktree struct {
 
 type GitBranch struct {
 	Name         string
+	FullHash     string
 	ShortHash    string
 	RelativeDate string
 	Upstream     string
@@ -140,7 +142,7 @@ func LoadGitRepo(rootDir string) GitRepo {
 			wtByBranch[wt.Branch] = wt.Path
 		}
 		if !wt.Bare && isDir(wt.Path) {
-			if stOut, err := runGitReadOnly(wt.Path, "status", "--porcelain=v1", "-uall"); err == nil {
+			if stOut, err := runGitReadOnly(wt.Path, "status", "--porcelain=v1", "-z", "-uall"); err == nil {
 				wt.Changes = parseStatusPorcelain(stOut)
 				wt.DirtyCount = len(wt.Changes)
 				for _, ch := range wt.Changes {
@@ -173,7 +175,7 @@ func LoadGitRepo(rootDir string) GitRepo {
 		repo.Root,
 		"for-each-ref",
 		"--sort=-committerdate",
-		"--format=%(HEAD)\x1f%(refname:short)\x1f%(objectname:short)\x1f%(committerdate:relative)\x1f%(upstream:short)\x1f%(contents:subject)\x1e",
+		"--format=%(HEAD)\x1f%(refname:short)\x1f%(objectname:short)\x1f%(committerdate:relative)\x1f%(upstream:short)\x1f%(contents:subject)\x1f%(objectname)\x1e",
 		"refs/heads",
 	); err == nil {
 		repo.Branches = parseBranches(brOut, wtByBranch)
@@ -281,6 +283,17 @@ func LoadGitFileDiff(worktreeDir string, file GitFileStatus) (content string, la
 		return text, ext, GitDiffMeta{Truncated: trunc}
 	}
 
+	// A rename pairs the index entry with its original path, so show the rename
+	// header plus any later edit to the new path.
+	if file.OldPath != "" && file.OldPath != file.Path {
+		staged, _ := runGitReadOnly(worktreeDir, "diff", "--no-color", "--cached", "-M", "--", file.Path, file.OldPath)
+		unstaged, _ := runGitReadOnly(worktreeDir, "diff", "--no-color", "--", file.Path)
+		if out := strings.TrimSpace(staged + "\n" + unstaged); out != "" {
+			text, trunc := truncateText(out, maxDiffBytes)
+			return text, "diff", trunc
+		}
+	}
+
 	// Prefer diff against HEAD so both staged and unstaged edits are visible.
 	out, err := runGitReadOnly(worktreeDir, "diff", "--no-color", "HEAD", "--", file.Path)
 	if err != nil || strings.TrimSpace(out) == "" {
@@ -370,25 +383,31 @@ func parseWorktreesPorcelain(raw string) []GitWorktree {
 	return out
 }
 
+// parseStatusPorcelain parses NUL-delimited "git status --porcelain=v1 -z"
+// output. Records carry literal paths, so non-ASCII names and names containing
+// " -> " survive unchanged. Rename and copy records are followed by a second
+// NUL record holding the original path.
 func parseStatusPorcelain(raw string) []GitFileStatus {
+	records := strings.Split(raw, "\x00")
 	var out []GitFileStatus
-	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
-		if len(line) < 4 {
+	for i := 0; i < len(records); i++ {
+		rec := records[i]
+		if len(rec) < 4 || rec[2] != ' ' {
 			continue
 		}
-		xy := line[:2]
-		path := strings.TrimSpace(line[3:])
-		// Handle rename format "old -> new".
-		if idx := strings.Index(path, " -> "); idx >= 0 {
-			path = path[idx+4:]
-		}
-		path = strings.Trim(path, `"`)
+		xy := rec[:2]
 		x, y := xy[0], xy[1]
 		st := GitFileStatus{
 			Code:   xy,
-			Path:   path,
+			Path:   rec[3:],
 			Staged: x != ' ' && x != '?',
 			Kind:   classifyStatusKind(x, y),
+		}
+		if x == 'R' || x == 'C' {
+			if i+1 < len(records) {
+				i++
+				st.OldPath = records[i]
+			}
 		}
 		out = append(out, st)
 	}
@@ -427,9 +446,14 @@ func parseBranches(raw string, wtByBranch map[string]string) []GitBranch {
 		if name == "" {
 			continue
 		}
+		fullHash := ""
+		if len(parts) > 6 {
+			fullHash = strings.TrimSpace(parts[6])
+		}
 		out = append(out, GitBranch{
 			Current:      strings.TrimSpace(parts[0]) == "*",
 			Name:         name,
+			FullHash:     fullHash,
 			ShortHash:    strings.TrimSpace(parts[2]),
 			RelativeDate: strings.TrimSpace(parts[3]),
 			Upstream:     strings.TrimSpace(parts[4]),

@@ -11,12 +11,15 @@ import (
 )
 
 var (
-	reFilePrefix  = regexp.MustCompile(`^(\d+)-(.*)$`)
-	reTitlePrefix = regexp.MustCompile(`^#?\s*0*(\d+)\s*[:：\-—]\s*(.+)$`)
-	reMDLink      = regexp.MustCompile(`\[([^\]]+)\]\(([^)]+)\)`)
-	reLeadingNum  = regexp.MustCompile(`^0*(\d+)\b`)
-	reBareNum     = regexp.MustCompile(`#?0*(\d+)`)
-	reChecklist   = regexp.MustCompile(`^\s*[-*+]\s+\[([ xX])\]\s+`)
+	reFilePrefix   = regexp.MustCompile(`^(\d+)-(.*)$`)
+	reTitlePrefix  = regexp.MustCompile(`^#?\s*0*(\d+)\s*[:：\-—]\s*(.+)$`)
+	reMDLink       = regexp.MustCompile(`\[([^\]]+)\]\(([^)]+)\)`)
+	reMDLinkRefDef = regexp.MustCompile(`(?m)^ {0,3}\[([^\]]+)\]:[ \t]*(?:<([^>]+)>|(\S+))`)
+	reMDLinkRef    = regexp.MustCompile(`\[([^\]]+)\]\[([^\]]*)\]`)
+	reLeadingNum   = regexp.MustCompile(`^#?0*(\d+)\b`)
+	reBareNum      = regexp.MustCompile(`#?0*(\d+)`)
+	reChecklist    = regexp.MustCompile(`^\s*[-*+]\s+\[([ xX])\]\s+`)
+	reComments     = regexp.MustCompile(`(?i)^#{1,6}\s*comments\b`)
 )
 
 func ParseTriageLabels(content string) map[string]string {
@@ -26,8 +29,6 @@ func ParseTriageLabels(content string) map[string]string {
 		"ready-for-agent": "ready-for-agent",
 		"ready-for-human": "ready-for-human",
 		"wontfix":         "wontfix",
-		"claimed":         "claimed",
-		"resolved":        "resolved",
 	}
 	for _, line := range strings.Split(content, "\n") {
 		trim := strings.TrimSpace(line)
@@ -99,6 +100,7 @@ func ParseTicket(path, content string, triageMap map[string]string) Ticket {
 	lines := strings.Split(strings.ReplaceAll(content, "\r\n", "\n"), "\n")
 	inHeader := true
 	inFence := false
+	inComments := false
 
 	for i, rawLine := range lines {
 		trim := strings.TrimSpace(rawLine)
@@ -118,6 +120,12 @@ func ParseTicket(path, content string, triageMap map[string]string) Ticket {
 		if strings.HasPrefix(trim, "## ") {
 			inHeader = false
 		}
+		// Conversation history lives under "## Comments"; its todos are not
+		// acceptance criteria.
+		if reComments.MatchString(trim) {
+			inComments = true
+			continue
+		}
 
 		if inHeader && i < 40 {
 			if key, val, ok := parseMetaLine(trim); ok {
@@ -135,6 +143,10 @@ func ParseTicket(path, content string, triageMap map[string]string) Ticket {
 					t.Summary = strings.TrimSpace(val)
 				}
 			}
+		}
+
+		if inComments {
+			continue
 		}
 
 		if m := reChecklist.FindStringSubmatch(rawLine); m != nil {
@@ -182,10 +194,10 @@ func parseMetaLine(line string) (key, val string, ok bool) {
 	rawKey := strings.TrimSpace(s[:colon])
 	rawVal := strings.TrimSpace(s[colon+1:])
 
-	// Handle "**Status:** resolved" (closing ** after colon) and "**Status**: resolved".
+	// Handle "**Status:** resolved" and "__Status:__ resolved" (bold closing
+	// after the colon), plus "**Status**: resolved".
 	rawKey = strings.Trim(rawKey, "*_` ")
-	rawVal = strings.TrimPrefix(rawVal, "**")
-	rawVal = strings.TrimSpace(rawVal)
+	rawVal = trimBoldMarkers(rawVal)
 
 	lowerKey := strings.ToLower(rawKey)
 	switch lowerKey {
@@ -194,6 +206,17 @@ func parseMetaLine(line string) (key, val string, ok bool) {
 	default:
 		return "", "", false
 	}
+}
+
+// trimBoldMarkers removes asterisk or underscore bold emphasis wrapped around
+// a metadata value.
+func trimBoldMarkers(val string) string {
+	val = strings.TrimSpace(val)
+	for _, marker := range []string{"**", "__"} {
+		val = strings.TrimPrefix(val, marker)
+		val = strings.TrimSuffix(val, marker)
+	}
+	return strings.TrimSpace(val)
 }
 
 func parseBlockerNumbers(val string) []int {
@@ -211,33 +234,43 @@ func parseBlockerNumbers(val string) []int {
 		}
 	}
 
-	// Extract numbers from markdown links first and mask them out.
-	rest := reMDLink.ReplaceAllStringFunc(v, func(match string) string {
-		sub := reMDLink.FindStringSubmatch(match)
-		if len(sub) == 3 {
-			base := filepath.Base(strings.TrimSpace(sub[2]))
-			if m := reLeadingNum.FindStringSubmatch(base); m != nil {
-				if n, err := strconv.Atoi(m[1]); err == nil {
-					add(n)
-					return " "
-				}
-			}
-			if m := reLeadingNum.FindStringSubmatch(strings.TrimSpace(sub[1])); m != nil {
-				if n, err := strconv.Atoi(m[1]); err == nil {
-					add(n)
-					return " "
-				}
-			}
-		}
-		return " "
-	})
-
-	// Parse remaining bare numbers separated by commas, Chinese enumerator, semicolons, or spaces.
+	// Each reference names one ticket: a bare number, a Markdown link, or a
+	// number followed by the ticket title. Only the leading number counts, so
+	// digits inside a title never become blocker edges.
 	replacer := strings.NewReplacer("、", ",", "，", ",", ";", ",", "；", ",")
-	for _, token := range strings.FieldsFunc(replacer.Replace(rest), func(r rune) bool {
-		return r == ',' || r == ' ' || r == '\t' || r == '/'
-	}) {
-		if m := reBareNum.FindStringSubmatch(token); m != nil {
+	for _, segment := range strings.Split(replacer.Replace(v), ",") {
+		segment = reMDLink.ReplaceAllStringFunc(segment, func(match string) string {
+			sub := reMDLink.FindStringSubmatch(match)
+			if len(sub) == 3 {
+				base := filepath.Base(strings.TrimSpace(sub[2]))
+				if m := reLeadingNum.FindStringSubmatch(base); m != nil {
+					if n, err := strconv.Atoi(m[1]); err == nil {
+						add(n)
+					}
+				} else if m := reLeadingNum.FindStringSubmatch(strings.TrimSpace(sub[1])); m != nil {
+					if n, err := strconv.Atoi(m[1]); err == nil {
+						add(n)
+					}
+				}
+			}
+			return " "
+		})
+
+		fields := strings.Fields(segment)
+		if len(fields) == 0 {
+			continue
+		}
+		if onlyNumbers(fields) {
+			for _, token := range fields {
+				if m := reBareNum.FindStringSubmatch(token); m != nil {
+					if n, err := strconv.Atoi(m[1]); err == nil {
+						add(n)
+					}
+				}
+			}
+			continue
+		}
+		if m := reLeadingNum.FindStringSubmatch(strings.Join(fields, " ")); m != nil {
 			if n, err := strconv.Atoi(m[1]); err == nil {
 				add(n)
 			}
@@ -246,10 +279,32 @@ func parseBlockerNumbers(val string) []int {
 	return nums
 }
 
+// onlyNumbers reports whether every field is a bare ticket number such as
+// "01" or "#2", so a whitespace separated list keeps its edges.
+func onlyNumbers(fields []string) bool {
+	for _, f := range fields {
+		if !reBareNum.MatchString(f) || reBareNum.FindString(f) != f {
+			return false
+		}
+	}
+	return true
+}
+
+// wayfinderLifecycle holds the two states a Wayfinder decision Ticket records in
+// its Status line. They are lifecycle, not triage, so a custom triage label
+// mapping never rewrites them.
+var wayfinderLifecycle = map[string]bool{
+	"claimed":  true,
+	"resolved": true,
+}
+
 func canonicalizeStatus(raw string, triageMap map[string]string) string {
 	norm := strings.ToLower(strings.TrimSpace(raw))
 	if norm == "" {
 		return ""
+	}
+	if wayfinderLifecycle[norm] {
+		return norm
 	}
 	if mapped, ok := triageMap[norm]; ok {
 		return mapped
