@@ -21,6 +21,11 @@ var tabLabels = []string{"Tickets", "Map", "Spec", "Glossary", "ADRs", "Git"}
 
 func (a *App) View(c *ui.Context) {
 	a.syncTicketSelection()
+	if a.CommentOpen {
+		if ticket := a.ActiveTicket(); ticket == nil || ticket.Path != a.CommentTargetPath {
+			a.CommentOpen = false
+		}
+	}
 	theme.Apply(c)
 	tk := theme.TokensOf(c)
 
@@ -45,6 +50,7 @@ func (a *App) View(c *ui.Context) {
 			hairlineV(c, tk)
 			a.workspaceArea(c, tk)
 		})
+		a.commentModal(c, tk)
 		feedback.ToastHost(c, feedback.ToastHostProps{})
 	})
 }
@@ -226,7 +232,7 @@ func (a *App) projectSidebar(c *ui.Context, tk *theme.Tokens) {
 						}
 
 						if hovered {
-							rm := ui.ButtonBase(cProj.Key("rm")).Label("移除 " + p.Name).Size(20, 20).Radius(4).
+							rm := ui.ButtonBase(cProj.Key("rm")).Label("移除 "+p.Name).Size(20, 20).Radius(4).
 								Center().Shrink(0).Cursor(ui.CursorPointer).TextColor(tk.TextTertiary)
 							if rm.Hovered() {
 								rm.Background(tk.FillSecondary).TextColor(tk.Error)
@@ -377,7 +383,7 @@ func (a *App) ticketListPane(c *ui.Context, tk *theme.Tokens) {
 		ui.Row(c).Wrap().Gap(4).Children(func() {
 			for _, ch := range chips {
 				active := a.Filter == ch.kind
-				cb := ui.ButtonBase(c.Key("flt:"+ch.label)).Label(ch.label).Row().Height(24).PaddingX(8).Gap(4).
+				cb := ui.ButtonBase(c.Key("flt:" + ch.label)).Label(ch.label).Row().Height(24).PaddingX(8).Gap(4).
 					AlignItems(ui.Center).Radius(tk.BorderRadiusSM).Cursor(ui.CursorPointer)
 				if active {
 					cb.Background(tk.Primary).TextColor(tk.PrimaryForeground)
@@ -663,7 +669,7 @@ func (a *App) ticketDetailView(c *ui.Context, tk *theme.Tokens, item *model.Tick
 			}
 		})
 
-		a.detailActions(c, item.Path)
+		a.detailActions(c, item.Path, item)
 	})
 
 	// Clickable dependency strip (only when edges exist).
@@ -697,7 +703,7 @@ func (a *App) docDetailView(c *ui.Context, tk *theme.Tokens, doc *model.DomainDo
 			}
 			ui.Text(c, doc.RelPath).FontSize(12).TextColor(tk.TextTertiary).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 		})
-		a.detailActions(c, doc.Path)
+		a.detailActions(c, doc.Path, nil)
 	})
 	hairlineH(c, tk)
 	a.markdownBody(c, doc.Path, doc.Content)
@@ -714,8 +720,26 @@ func (a *App) backButton(c *ui.Context) {
 	}
 }
 
-func (a *App) detailActions(c *ui.Context, absPath string) {
+func (a *App) detailActions(c *ui.Context, absPath string, item *model.Ticket) {
 	ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+		if item != nil && a.CanComment() {
+			comment := action.ActionIcon(c, lucide.MessageSquare(), action.ActionIconProps{
+				Size:  theme.Small,
+				Title: "写评论",
+			})
+			if comment.Clicked() {
+				a.OpenComment(item)
+			}
+		}
+		if item != nil && a.LastComment != nil && a.LastComment.Path == item.Path && a.LastCommentRoot == a.SelectedProjectPath {
+			undo := action.ActionIcon(c, lucide.Undo2(), action.ActionIconProps{
+				Size:  theme.Small,
+				Title: "撤销评论",
+			})
+			if undo.Clicked() {
+				a.UndoLastComment()
+			}
+		}
 		rawIcon := lucide.Code()
 		rawTitle := "查看原文"
 		if a.RawMode {
@@ -732,6 +756,39 @@ func (a *App) detailActions(c *ui.Context, absPath string) {
 		}
 		action.CopyButton(c, absPath, action.CopyButtonProps{
 			Size: theme.Small,
+		})
+	})
+}
+
+func (a *App) commentModal(c *ui.Context, tk *theme.Tokens) {
+	ui.Modal(c, &a.CommentOpen, func() {
+		item := a.ActiveTicket()
+		if item == nil || item.Path != a.CommentTargetPath {
+			a.CommentOpen = false
+			return
+		}
+		ui.Column(c).Width(520).Gap(10).Children(func() {
+			ui.Text(c, "添加评论").FontSize(16).FontWeight(600)
+			ui.Text(c, item.FileName).FontSize(12).TextColor(tk.TextTertiary).SingleLine()
+			if item.Derived == model.StateResolved {
+				note := "该 Ticket 已关闭；评论不会改变它的状态。"
+				if item.CanonicalStatus == "wontfix" {
+					note = "该 Ticket 是 wontfix；评论不会重开它。"
+				}
+				ui.Text(c, note).FontSize(12).TextColor(tk.TextTertiary)
+			}
+			ui.TextArea(c, &a.CommentDraft).Label("评论").Placeholder("写点什么…").Width(520).Height(140).AutoFocus()
+			if a.CommentError != "" {
+				ui.Text(c, a.CommentError).FontSize(12).TextColor(tk.ErrorText)
+			}
+			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
+				if action.Button(c, "取消", action.ButtonProps{}).Clicked() {
+					a.CloseComment()
+				}
+				if action.Button(c, "提交", action.ButtonProps{Variant: action.Primary}).Clicked() {
+					a.SubmitComment()
+				}
+			})
 		})
 	})
 }

@@ -1,6 +1,8 @@
 package uiapp
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -126,6 +128,13 @@ type App struct {
 	navStack           []navSnapshot
 	RawMode            bool
 
+	CommentOpen       bool
+	CommentDraft      string
+	CommentError      string
+	CommentTargetPath string
+	LastComment       *model.CommentAppend
+	LastCommentRoot   string
+
 	ListScroll   ui.ScrollState
 	DetailScroll ui.ScrollState
 	PendingToast string
@@ -141,13 +150,13 @@ type App struct {
 	GitLogRef            string // "" = worktree HEAD, "--all" = all refs, or branch name
 	GitSearchQuery       string
 	GitCommits           []model.GitCommit
-	SelectedCommitHash  string
-	SelectedBranchName  string
-	SelectedChangePath  string
-	expandedCommitFiles map[string]bool
-	commitDetailCache   map[string]cachedCommitDetail
-	commitFileDiffCache map[string]cachedFileDiff
-	fileDiffCache       map[string]cachedFileDiff
+	SelectedCommitHash   string
+	SelectedBranchName   string
+	SelectedChangePath   string
+	expandedCommitFiles  map[string]bool
+	commitDetailCache    map[string]cachedCommitDetail
+	commitFileDiffCache  map[string]cachedFileDiff
+	fileDiffCache        map[string]cachedFileDiff
 }
 
 func New(opts Options) *App {
@@ -451,6 +460,87 @@ func (a *App) SelectTicket(tk model.Ticket) {
 	a.SelectedTicketNum = tk.Number
 	a.SelectedTicketPath = tk.Path
 	a.DetailScroll = ui.ScrollState{}
+}
+
+// CanComment reports whether the active Project's tracker accepts local Markdown
+// comments. Remote trackers stay read-only.
+func (a *App) CanComment() bool {
+	p := a.ActiveProject()
+	return p != nil && p.Tracker == model.TrackerLocalMarkdown
+}
+
+func (a *App) OpenComment(tk *model.Ticket) {
+	if tk == nil {
+		return
+	}
+	if a.CommentTargetPath != tk.Path {
+		a.CommentDraft = ""
+	}
+	a.CommentTargetPath = tk.Path
+	a.CommentError = ""
+	a.CommentOpen = true
+}
+
+func (a *App) CloseComment() {
+	a.CommentOpen = false
+	a.CommentError = ""
+}
+
+func (a *App) SubmitComment() {
+	p := a.ActiveProject()
+	tk := a.ActiveTicket()
+	if p == nil || tk == nil || tk.Path != a.CommentTargetPath {
+		a.CloseComment()
+		return
+	}
+	append, err := model.AppendTicketComment(p.Root, tk.Path, a.CommentDraft, tk.Content)
+	if err != nil {
+		switch {
+		case errors.Is(err, model.ErrCommentConflict):
+			a.CommentError = "文件已在外部修改，请刷新后重试。"
+		case errors.Is(err, model.ErrEmptyComment):
+			a.CommentError = "评论不能为空。"
+		case errors.Is(err, model.ErrCommentPath):
+			a.CommentError = "无法写入该文件（路径不安全）。"
+		case errors.Is(err, os.ErrPermission):
+			a.CommentError = "文件是只读的，无法写入。"
+		default:
+			a.CommentError = "写入失败：" + err.Error()
+		}
+		return
+	}
+	a.LastComment = &append
+	a.LastCommentRoot = p.Root
+	a.CommentDraft = ""
+	a.CommentError = ""
+	a.CommentOpen = false
+	a.ReloadAll()
+	a.PendingToast = "评论已添加"
+}
+
+func (a *App) UndoLastComment() {
+	if a.LastComment == nil {
+		return
+	}
+	root := a.LastCommentRoot
+	if root == "" {
+		root = a.SelectedProjectPath
+	}
+	if err := model.UndoCommentAppend(root, *a.LastComment); err != nil {
+		switch {
+		case errors.Is(err, model.ErrCommentConflict):
+			a.PendingToast = "文件已变化，无法撤销"
+		case errors.Is(err, model.ErrCommentPath):
+			a.PendingToast = "无法撤销：路径不安全"
+		default:
+			a.PendingToast = "撤销失败：" + err.Error()
+		}
+		return
+	}
+	a.LastComment = nil
+	a.LastCommentRoot = ""
+	a.ReloadAll()
+	a.PendingToast = "评论已撤销"
 }
 
 func (a *App) JumpToTicketNumber(num int) bool {

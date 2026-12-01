@@ -1,5 +1,7 @@
 # Read-Only Local Markdown Boundary for v1
 
+> Superseded by [ADR-0003](0003-append-only-ticket-comments.md) for v2 append-only comments. The v1 boundary below remains the historical record.
+
 In v1, the application is a strictly read-only inspector for local-markdown Matt Pocock skills projects (`.scratch/`, `docs/agents/`, `GLOSSARY.md`, `docs/adr/`). It never writes to, modifies, or creates files inside managed target repositories, and it never shells out to remote issue tracker CLIs (`gh` / `glab`).
 
 ## Considered Options
