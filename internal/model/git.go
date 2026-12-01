@@ -44,6 +44,7 @@ type GitWorktree struct {
 
 type GitBranch struct {
 	Name         string
+	FullHash     string
 	ShortHash    string
 	RelativeDate string
 	Upstream     string
@@ -166,7 +167,7 @@ func LoadGitRepo(rootDir string) GitRepo {
 		repo.Root,
 		"for-each-ref",
 		"--sort=-committerdate",
-		"--format=%(HEAD)\x1f%(refname:short)\x1f%(objectname:short)\x1f%(committerdate:relative)\x1f%(upstream:short)\x1f%(contents:subject)\x1e",
+		"--format=%(HEAD)\x1f%(refname:short)\x1f%(objectname:short)\x1f%(committerdate:relative)\x1f%(upstream:short)\x1f%(contents:subject)\x1f%(objectname)\x1e",
 		"refs/heads",
 	); err == nil {
 		repo.Branches = parseBranches(brOut, wtByBranch)
@@ -411,9 +412,14 @@ func parseBranches(raw string, wtByBranch map[string]string) []GitBranch {
 		if name == "" {
 			continue
 		}
+		fullHash := ""
+		if len(parts) > 6 {
+			fullHash = strings.TrimSpace(parts[6])
+		}
 		out = append(out, GitBranch{
 			Current:      strings.TrimSpace(parts[0]) == "*",
 			Name:         name,
+			FullHash:     fullHash,
 			ShortHash:    strings.TrimSpace(parts[2]),
 			RelativeDate: strings.TrimSpace(parts[3]),
 			Upstream:     strings.TrimSpace(parts[4]),
