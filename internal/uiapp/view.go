@@ -20,6 +20,7 @@ import (
 var tabLabels = []string{"Tickets", "Map", "Spec", "Glossary", "ADRs", "Git"}
 
 func (a *App) View(c *ui.Context) {
+	a.syncTicketSelection()
 	theme.Apply(c)
 	tk := theme.TokensOf(c)
 
@@ -565,7 +566,7 @@ func (a *App) detailPane(c *ui.Context, tk *theme.Tokens, p *model.Project) {
 	pane.Children(func() {
 		// Linked relative .md document takes priority with a Back button.
 		if a.LinkedDoc != nil {
-			a.docDetailView(c, tk, a.LinkedDoc, true)
+			a.docDetailView(c, tk, a.LinkedDoc, a.CanGoBack())
 			return
 		}
 
@@ -590,7 +591,7 @@ func (a *App) detailPane(c *ui.Context, tk *theme.Tokens, p *model.Project) {
 				})
 				return
 			}
-			a.docDetailView(c, tk, doc, false)
+			a.docDetailView(c, tk, doc, a.CanGoBack())
 		case TabSpec:
 			var doc *model.DomainDoc
 			if eff := a.ActiveEffort(); eff != nil {
@@ -602,7 +603,7 @@ func (a *App) detailPane(c *ui.Context, tk *theme.Tokens, p *model.Project) {
 				})
 				return
 			}
-			a.docDetailView(c, tk, doc, false)
+			a.docDetailView(c, tk, doc, a.CanGoBack())
 		case TabGlossary:
 			doc := a.ActiveGlossary()
 			if doc == nil {
@@ -611,7 +612,7 @@ func (a *App) detailPane(c *ui.Context, tk *theme.Tokens, p *model.Project) {
 				})
 				return
 			}
-			a.docDetailView(c, tk, doc, false)
+			a.docDetailView(c, tk, doc, a.CanGoBack())
 		case TabADRs:
 			doc := a.ActiveADR()
 			if doc == nil {
@@ -620,7 +621,7 @@ func (a *App) detailPane(c *ui.Context, tk *theme.Tokens, p *model.Project) {
 				})
 				return
 			}
-			a.docDetailView(c, tk, doc, false)
+			a.docDetailView(c, tk, doc, a.CanGoBack())
 		case TabGit:
 			a.gitDetailPane(c, tk)
 		}
@@ -694,8 +695,7 @@ func (a *App) docDetailView(c *ui.Context, tk *theme.Tokens, doc *model.DomainDo
 					Title: "返回",
 				})
 				if back.Clicked() {
-					a.LinkedDoc = nil
-					a.DetailScroll = ui.ScrollState{}
+					a.GoBack()
 				}
 			}
 			ui.Text(c, doc.RelPath).FontSize(12).TextColor(tk.TextTertiary).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)

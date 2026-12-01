@@ -111,8 +111,9 @@ func LoadProject(rootDir string) Project {
 }
 
 // DirSignature computes a lightweight, read-only signature over only the Matt Pocock
-// metadata/scratch/docs files so periodic polling never walks source trees.
-func DirSignature(rootDir string) string {
+// metadata/scratch/docs files so periodic polling never walks source trees. Extra files
+// (such as the open linked document) are stat'ed in addition to the fixed set.
+func DirSignature(rootDir string, extraFiles ...string) string {
 	h := sha256.New()
 	record := func(path string) {
 		info, err := os.Stat(path)
@@ -128,6 +129,11 @@ func DirSignature(rootDir string) string {
 	record(filepath.Join(rootDir, "docs", "agents", "issue-tracker.md"))
 	record(filepath.Join(rootDir, "docs", "agents", "triage-labels.md"))
 	record(filepath.Join(rootDir, "docs", "agents", "domain.md"))
+	for _, extra := range extraFiles {
+		if extra != "" {
+			record(extra)
+		}
+	}
 
 	recordDirMD := func(dir string) {
 		entries, err := os.ReadDir(dir)
@@ -170,10 +176,25 @@ func DirSignature(rootDir string) string {
 		record(filepath.Join(gitDir, "HEAD"))
 		record(filepath.Join(gitDir, "index"))
 		record(filepath.Join(gitDir, "packed-refs"))
-		if heads, err := os.ReadDir(filepath.Join(gitDir, "refs", "heads")); err == nil {
-			for _, e := range heads {
-				record(filepath.Join(gitDir, "refs", "heads", e.Name()))
+		// Refs nest (refs/heads/feature/team/foo). Ref files are tiny, so hash their
+		// content to notice a ref that moves within the same mtime tick.
+		_ = filepath.Walk(filepath.Join(gitDir, "refs"), func(path string, info os.FileInfo, err error) error {
+			if err != nil || info == nil || info.IsDir() {
+				return nil
 			}
+			data, readErr := os.ReadFile(path)
+			if readErr != nil {
+				return nil
+			}
+			rel, _ := filepath.Rel(rootDir, path)
+			fmt.Fprintf(h, "%s|%s\n", rel, strings.TrimSpace(string(data)))
+			return nil
+		})
+		// An unstaged worktree edit leaves the index untouched, so ask Git's own stat
+		// cache which tracked files differ from the index. One bounded process; it
+		// never scans untracked files or the source tree.
+		if out, err := runGitReadOnly(rootDir, "diff-files", "--name-only", "-z"); err == nil && out != "" {
+			fmt.Fprintf(h, "diff-files|%s\n", out)
 		}
 		if wts, err := os.ReadDir(filepath.Join(gitDir, "worktrees")); err == nil {
 			for _, e := range wts {
