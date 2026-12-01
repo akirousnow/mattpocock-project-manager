@@ -1,6 +1,6 @@
 # Matt Pocock Project Manager
 
-A read-only desktop inspector for local repositories configured with Matt Pocock's engineering skills, focused on **Effort** progress, **Ticket** dependency status, and **Domain Doc** browsing.
+A desktop inspector for local repositories configured with Matt Pocock's engineering skills, focused on **Effort** progress, **Ticket** dependency status, and **Domain Doc** browsing. It can append **Comment**s to local Markdown **Ticket**s, but never changes their status or dependencies.
 
 ## Language
 
@@ -15,6 +15,10 @@ _Avoid_: Feature, Initiative, Folder
 **Ticket**:
 A single decision or implementation work item within an **Effort**, carrying a status, optional type, acceptance checklist, and blocking dependencies on other **Ticket**s.
 _Avoid_: Issue, Task, Card
+
+**Comment**:
+An append-only note under a **Ticket**'s ## Comments heading. It records conversation or follow-up without changing the **Ticket**'s status, acceptance checklist, or dependencies.
+_Avoid_: Reply, note, message
 
 **Frontier**:
 The set of open, unclaimed **Ticket**s in an **Effort** whose blocking **Ticket**s are all resolved, representing work that can start immediately.

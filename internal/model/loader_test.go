@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -184,8 +185,18 @@ func TestLoadRealMyGoAppReadOnly(t *testing.T) {
 	if len(p.Glossaries) < 1 || len(p.ADRs) < 5 {
 		t.Fatalf("expected glossary and >=5 ADRs, got glossaries=%d adrs=%d", len(p.Glossaries), len(p.ADRs))
 	}
-	if eff.Stats.Total != 41 {
-		t.Fatalf("expected 41 tickets in typora-mygo, got %d", eff.Stats.Total)
+	entries, err := os.ReadDir(filepath.Join(demoPath, ".scratch", "typora-mygo", "issues"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedTickets := 0
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(strings.ToLower(entry.Name()), ".md") {
+			expectedTickets++
+		}
+	}
+	if eff.Stats.Total != expectedTickets {
+		t.Fatalf("expected %d tickets in typora-mygo, got %d", expectedTickets, eff.Stats.Total)
 	}
 	if eff.Stats.Frontier == 0 || eff.Stats.Blocked == 0 || eff.Stats.Resolved == 0 {
 		t.Fatalf("expected non-zero frontier/blocked/resolved breakdown, got %+v", eff.Stats)
