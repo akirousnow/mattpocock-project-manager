@@ -10,6 +10,8 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 )
 
 // IsMattPocockProject reports whether dir contains any Matt Pocock skills signal.
@@ -151,8 +153,9 @@ func DirSignature(rootDir string, extraFiles ...string) string {
 	recordDirMD(filepath.Join(rootDir, "docs", "adr"))
 
 	// Multi-context glossaries & ADRs referenced from GLOSSARY-MAP.md.
-	if data, err := os.ReadFile(filepath.Join(rootDir, "GLOSSARY-MAP.md")); err == nil {
-		for _, link := range parseGlossaryMapLinks(rootDir, string(data)) {
+	mapPath := filepath.Join(rootDir, "GLOSSARY-MAP.md")
+	if data, err := os.ReadFile(mapPath); err == nil {
+		for _, link := range parseGlossaryMapLinksCached(rootDir, mapPath, string(data)) {
 			record(link.path)
 			recordDirMD(filepath.Join(filepath.Dir(link.path), "docs", "adr"))
 		}
@@ -176,25 +179,25 @@ func DirSignature(rootDir string, extraFiles ...string) string {
 		record(filepath.Join(gitDir, "HEAD"))
 		record(filepath.Join(gitDir, "index"))
 		record(filepath.Join(gitDir, "packed-refs"))
-		// Refs nest (refs/heads/feature/team/foo). Ref files are tiny, so hash their
-		// content to notice a ref that moves within the same mtime tick.
+		// Refs nest (refs/heads/feature/team/foo), so every level is walked. Only the
+		// stat is recorded: the poll must not read each loose ref on every tick.
 		_ = filepath.Walk(filepath.Join(gitDir, "refs"), func(path string, info os.FileInfo, err error) error {
 			if err != nil || info == nil || info.IsDir() {
 				return nil
 			}
-			data, readErr := os.ReadFile(path)
-			if readErr != nil {
-				return nil
-			}
-			rel, _ := filepath.Rel(rootDir, path)
-			fmt.Fprintf(h, "%s|%s\n", rel, strings.TrimSpace(string(data)))
+			record(path)
 			return nil
 		})
 		// An unstaged worktree edit leaves the index untouched, so ask Git's own stat
-		// cache which tracked files differ from the index. One bounded process; it
-		// never scans untracked files or the source tree.
-		if out, err := runGitReadOnly(rootDir, "diff-files", "--name-only", "-z"); err == nil && out != "" {
-			fmt.Fprintf(h, "diff-files|%s\n", out)
+		// cache which tracked files differ from the index. The listing is bounded, and
+		// each dirty file contributes its size and mtime: a second edit to a file that
+		// was already dirty still moves the signature.
+		for _, rel := range dirtyTrackedFiles(rootDir) {
+			fmt.Fprintf(h, "dirty|%s", rel)
+			if info, statErr := os.Stat(filepath.Join(rootDir, filepath.FromSlash(rel))); statErr == nil {
+				fmt.Fprintf(h, "|%d|%d", info.Size(), info.ModTime().UnixNano())
+			}
+			fmt.Fprintln(h)
 		}
 		if wts, err := os.ReadDir(filepath.Join(gitDir, "worktrees")); err == nil {
 			for _, e := range wts {
@@ -207,6 +210,52 @@ func DirSignature(rootDir string, extraFiles ...string) string {
 	}
 
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+const (
+	// gitDirtyTimeout bounds the read-only dirty check used by polling. It stays far
+	// below the interactive Git timeout, so a slow repository never stalls the UI
+	// thread for the full five seconds.
+	gitDirtyTimeout = 500 * time.Millisecond
+	// gitDirtyFallbackTTL keeps the last good listing usable while Git is too slow to
+	// answer, so a transient stall does not read as a clean worktree.
+	gitDirtyFallbackTTL = 30 * time.Second
+)
+
+type gitDirtyCacheEntry struct {
+	paths []string
+	at    time.Time
+}
+
+var (
+	gitDirtyMu    sync.Mutex
+	gitDirtyCache = map[string]gitDirtyCacheEntry{}
+)
+
+// dirtyTrackedFiles lists the tracked files whose worktree copy differs from the
+// index. Each call is fresh unless Git exceeds gitDirtyTimeout; then the last
+// listing within gitDirtyFallbackTTL stands in for it.
+func dirtyTrackedFiles(rootDir string) []string {
+	out, err := runGitReadOnlyTimeout(rootDir, gitDirtyTimeout, "diff-files", "--name-only", "-z")
+	if err != nil {
+		gitDirtyMu.Lock()
+		entry, cached := gitDirtyCache[rootDir]
+		gitDirtyMu.Unlock()
+		if cached && time.Since(entry.at) < gitDirtyFallbackTTL {
+			return entry.paths
+		}
+		return nil
+	}
+	var paths []string
+	for _, name := range strings.Split(out, "\x00") {
+		if name != "" {
+			paths = append(paths, name)
+		}
+	}
+	gitDirtyMu.Lock()
+	gitDirtyCache[rootDir] = gitDirtyCacheEntry{paths: paths, at: time.Now()}
+	gitDirtyMu.Unlock()
+	return paths
 }
 
 func readHeadBranchFast(gitDir string) string {
@@ -342,7 +391,7 @@ func loadDomainDocs(projectRoot string) (glossaries []DomainDoc, adrs []DomainDo
 	mapPath := filepath.Join(projectRoot, "GLOSSARY-MAP.md")
 	if mapDoc := loadSingleDoc(projectRoot, mapPath, ""); mapDoc != nil {
 		addGlossary(mapDoc)
-		for _, entry := range parseGlossaryMapLinks(projectRoot, mapDoc.Content) {
+		for _, entry := range parseGlossaryMapLinksCached(projectRoot, mapPath, mapDoc.Content) {
 			addGlossary(loadSingleDoc(projectRoot, entry.path, entry.context))
 			addADRDir(filepath.Join(filepath.Dir(entry.path), "docs", "adr"), entry.context)
 		}
@@ -376,14 +425,31 @@ func parseGlossaryMapLinks(projectRoot, content string) []glossaryMapEntry {
 		target string
 	}
 	var matches []linkMatch
+	// A span already read as a definition or as another link form must not be
+	// reread as a shortcut reference.
+	var claimed [][2]int
+	overlaps := func(start, end int) bool {
+		for _, span := range claimed {
+			if start < span[1] && span[0] < end {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, m := range reMDLinkRefDef.FindAllStringSubmatchIndex(content, -1) {
+		claimed = append(claimed, [2]int{m[0], m[1]})
+	}
 	for _, m := range reMDLink.FindAllStringSubmatchIndex(content, -1) {
 		matches = append(matches, linkMatch{
 			start:  m[0],
 			label:  content[m[2]:m[3]],
 			target: content[m[4]:m[5]],
 		})
+		claimed = append(claimed, [2]int{m[0], m[1]})
 	}
 	for _, m := range reMDLinkRef.FindAllStringSubmatchIndex(content, -1) {
+		claimed = append(claimed, [2]int{m[0], m[1]})
 		label := content[m[2]:m[3]]
 		key := normalizeRefLabel(content[m[4]:m[5]])
 		if key == "" {
@@ -395,17 +461,67 @@ func parseGlossaryMapLinks(projectRoot, content string) []glossaryMapEntry {
 		}
 		matches = append(matches, linkMatch{start: m[0], label: label, target: target})
 	}
+	// A shortcut reference is a bare [Label] that has a [Label]: definition.
+	for _, m := range reMDLinkShort.FindAllStringSubmatchIndex(content, -1) {
+		if overlaps(m[0], m[1]) {
+			continue
+		}
+		label := content[m[2]:m[3]]
+		target, ok := defs[normalizeRefLabel(label)]
+		if !ok {
+			continue
+		}
+		matches = append(matches, linkMatch{start: m[0], label: label, target: target})
+		claimed = append(claimed, [2]int{m[0], m[1]})
+	}
 	sort.SliceStable(matches, func(i, j int) bool { return matches[i].start < matches[j].start })
 
 	var out []glossaryMapEntry
+	seen := make(map[string]struct{}, len(matches))
 	for _, m := range matches {
 		abs, ok := resolveGlossaryMapTarget(projectRoot, m.target)
 		if !ok {
 			continue
 		}
+		if _, dup := seen[abs]; dup {
+			continue
+		}
+		seen[abs] = struct{}{}
 		out = append(out, glossaryMapEntry{context: strings.TrimSpace(m.label), path: abs})
 	}
 	return out
+}
+
+// glossaryMapCacheEntry keeps the last parse of a GLOSSARY-MAP.md, keyed by the
+// file's size and mtime, so the two-second poll never reparses an unchanged map.
+type glossaryMapCacheEntry struct {
+	size  int64
+	mtime time.Time
+	links []glossaryMapEntry
+}
+
+var (
+	glossaryMapCacheMu sync.Mutex
+	glossaryMapCache   = map[string]glossaryMapCacheEntry{}
+)
+
+// parseGlossaryMapLinksCached parses the map only when its size or mtime moved.
+func parseGlossaryMapLinksCached(projectRoot, mapPath, content string) []glossaryMapEntry {
+	info, err := os.Stat(mapPath)
+	if err != nil {
+		return parseGlossaryMapLinks(projectRoot, content)
+	}
+	glossaryMapCacheMu.Lock()
+	entry, cached := glossaryMapCache[mapPath]
+	glossaryMapCacheMu.Unlock()
+	if cached && entry.size == info.Size() && entry.mtime.Equal(info.ModTime()) {
+		return entry.links
+	}
+	links := parseGlossaryMapLinks(projectRoot, content)
+	glossaryMapCacheMu.Lock()
+	glossaryMapCache[mapPath] = glossaryMapCacheEntry{size: info.Size(), mtime: info.ModTime(), links: links}
+	glossaryMapCacheMu.Unlock()
+	return links
 }
 
 // resolveGlossaryMapTarget turns a Markdown link target into an absolute Markdown

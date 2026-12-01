@@ -75,6 +75,28 @@ type navSnapshot struct {
 	adrID      string
 	ticketNum  int
 	ticketPath string
+	filter     FilterKind
+	search     string
+}
+
+// sameLocation reports whether two snapshots show the reader the same place, so
+// Back never lands on the location it just left.
+func (s navSnapshot) sameLocation(other navSnapshot) bool {
+	return s.tab == other.tab &&
+		docPath(s.linkedDoc) == docPath(other.linkedDoc) &&
+		s.glossaryID == other.glossaryID &&
+		s.adrID == other.adrID &&
+		s.ticketNum == other.ticketNum &&
+		s.ticketPath == other.ticketPath &&
+		s.filter == other.filter &&
+		s.search == other.search
+}
+
+func docPath(doc *model.DomainDoc) string {
+	if doc == nil {
+		return ""
+	}
+	return doc.Path
 }
 
 type Options struct {
@@ -218,17 +240,30 @@ func (a *App) ActiveTicket() *model.Ticket {
 	if eff == nil || len(eff.Tickets) == 0 {
 		return nil
 	}
-	var tk *model.Ticket
-	if a.SelectedTicketPath != "" {
-		tk, _ = eff.TicketByPath(a.SelectedTicketPath)
-	}
-	if tk == nil && a.SelectedTicketNum > 0 {
-		tk, _ = eff.TicketByNumber(a.SelectedTicketNum)
-	}
+	tk := a.chosenTicket(eff)
 	if tk == nil || !a.ticketVisible(*tk) {
 		return nil
 	}
 	return tk
+}
+
+// chosenTicket resolves the reader's selection whether or not the current filter or
+// search still lists it.
+func (a *App) chosenTicket(eff *model.Effort) *model.Ticket {
+	if eff == nil {
+		return nil
+	}
+	if a.SelectedTicketPath != "" {
+		if tk, _ := eff.TicketByPath(a.SelectedTicketPath); tk != nil {
+			return tk
+		}
+	}
+	if a.SelectedTicketNum > 0 {
+		if tk, _ := eff.TicketByNumber(a.SelectedTicketNum); tk != nil {
+			return tk
+		}
+	}
+	return nil
 }
 
 func (a *App) ticketVisible(tk model.Ticket) bool {
@@ -241,12 +276,11 @@ func (a *App) ticketVisible(tk model.Ticket) bool {
 }
 
 // syncTicketSelection aligns the selection with the filtered and searched list. The
-// SearchBar writes SearchQuery directly, so this reconciles on every render.
+// SearchBar writes SearchQuery directly, so this reconciles on every render. An
+// empty list keeps the reader's choice: ActiveTicket hides it until it reappears.
 func (a *App) syncTicketSelection() {
 	filtered := a.FilteredTickets()
 	if len(filtered) == 0 {
-		a.SelectedTicketNum = 0
-		a.SelectedTicketPath = ""
 		return
 	}
 	for _, tk := range filtered {
@@ -438,6 +472,7 @@ func (a *App) JumpToTicketNumber(num int) bool {
 	return true
 }
 
+// SetTab is a user-initiated view change, so it starts a fresh Back history.
 func (a *App) SetTab(tab ViewTab) {
 	if a.ActiveTab == tab && a.LinkedDoc == nil {
 		return
@@ -445,6 +480,17 @@ func (a *App) SetTab(tab ViewTab) {
 	a.ActiveTab = tab
 	a.LinkedDoc = nil
 	a.navStack = nil
+	a.DetailScroll = ui.ScrollState{}
+	if tab == TabGit {
+		a.EnsureGitLoaded()
+	}
+}
+
+// routeTab switches the detail pane while following an in-app link. It keeps the
+// Back stack, which the link handler fills with the location being left.
+func (a *App) routeTab(tab ViewTab) {
+	a.ActiveTab = tab
+	a.LinkedDoc = nil
 	a.DetailScroll = ui.ScrollState{}
 	if tab == TabGit {
 		a.EnsureGitLoaded()
@@ -616,7 +662,9 @@ func (a *App) reconcileSelection() {
 		return
 	}
 	a.SelectedEffortSlug = eff.Slug
-	if a.ActiveTicket() == nil {
+	// Only a selection that no longer exists falls back to the default; a filter or
+	// search that hides it keeps the reader's place.
+	if a.chosenTicket(eff) == nil {
 		a.pickDefaultTicket(eff)
 	}
 }
@@ -653,12 +701,12 @@ func (a *App) HandleMarkdownLink(currentFile, url string) {
 			return
 		}
 		if eff.MapDoc != nil && eff.MapDoc.Path == doc.Path {
-			a.SetTab(TabMap)
+			a.routeTab(TabMap)
 			a.pushNav(snap)
 			return
 		}
 		if eff.SpecDoc != nil && eff.SpecDoc.Path == doc.Path {
-			a.SetTab(TabSpec)
+			a.routeTab(TabSpec)
 			a.pushNav(snap)
 			return
 		}
@@ -666,7 +714,7 @@ func (a *App) HandleMarkdownLink(currentFile, url string) {
 	for _, g := range p.Glossaries {
 		if g.Path == doc.Path {
 			a.SelectedGlossaryID = g.ID
-			a.SetTab(TabGlossary)
+			a.routeTab(TabGlossary)
 			a.pushNav(snap)
 			return
 		}
@@ -674,7 +722,7 @@ func (a *App) HandleMarkdownLink(currentFile, url string) {
 	for _, adr := range p.ADRs {
 		if adr.Path == doc.Path {
 			a.SelectedADRID = adr.ID
-			a.SetTab(TabADRs)
+			a.routeTab(TabADRs)
 			a.pushNav(snap)
 			return
 		}
@@ -693,23 +741,16 @@ func (a *App) currentNavSnapshot() navSnapshot {
 		adrID:      a.SelectedADRID,
 		ticketNum:  a.SelectedTicketNum,
 		ticketPath: a.SelectedTicketPath,
+		filter:     a.Filter,
+		search:     a.SearchQuery,
 	}
 }
 
 // pushNav records where the reader was before a link navigation. Repeated links to
 // the same location are ignored so Back always moves.
 func (a *App) pushNav(snap navSnapshot) {
-	if snap.tab == a.ActiveTab {
-		current, previous := "", ""
-		if a.LinkedDoc != nil {
-			current = a.LinkedDoc.Path
-		}
-		if snap.linkedDoc != nil {
-			previous = snap.linkedDoc.Path
-		}
-		if current == previous {
-			return
-		}
+	if snap.sameLocation(a.currentNavSnapshot()) {
+		return
 	}
 	a.navStack = append(a.navStack, snap)
 }
@@ -732,6 +773,8 @@ func (a *App) GoBack() bool {
 	a.SelectedADRID = snap.adrID
 	a.SelectedTicketNum = snap.ticketNum
 	a.SelectedTicketPath = snap.ticketPath
+	a.Filter = snap.filter
+	a.SearchQuery = snap.search
 	a.DetailScroll = ui.ScrollState{}
 	if a.ActiveTab == TabGit {
 		a.EnsureGitLoaded()

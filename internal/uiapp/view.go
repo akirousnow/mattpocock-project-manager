@@ -632,6 +632,9 @@ func (a *App) ticketDetailView(c *ui.Context, tk *theme.Tokens, item *model.Tick
 	// Top compact meta bar.
 	ui.Row(c).Height(42).PaddingX(16).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 		ui.Row(c).Gap(6).AlignItems(ui.Center).Grow(1).Basis(0).MinWidth(0).Children(func() {
+			if a.CanGoBack() {
+				a.backButton(c)
+			}
 			if item.NumLabel != "" {
 				ui.Text(c, "#"+item.NumLabel).FontSize(13).FontWeight(600).FontFeatures("tnum").
 					TextColor(tk.TextSecondary).SingleLine()
@@ -690,13 +693,7 @@ func (a *App) docDetailView(c *ui.Context, tk *theme.Tokens, doc *model.DomainDo
 	ui.Row(c).Height(42).PaddingX(16).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Grow(1).Basis(0).MinWidth(0).Children(func() {
 			if canGoBack {
-				back := action.ActionIcon(c, lucide.ArrowLeft(), action.ActionIconProps{
-					Size:  theme.Small,
-					Title: "返回",
-				})
-				if back.Clicked() {
-					a.GoBack()
-				}
+				a.backButton(c)
 			}
 			ui.Text(c, doc.RelPath).FontSize(12).TextColor(tk.TextTertiary).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
 		})
@@ -704,6 +701,17 @@ func (a *App) docDetailView(c *ui.Context, tk *theme.Tokens, doc *model.DomainDo
 	})
 	hairlineH(c, tk)
 	a.markdownBody(c, doc.Path, doc.Content)
+}
+
+// backButton renders the control that returns to the previous document or view.
+func (a *App) backButton(c *ui.Context) {
+	back := action.ActionIcon(c, lucide.ArrowLeft(), action.ActionIconProps{
+		Size:  theme.Small,
+		Title: "返回",
+	})
+	if back.Clicked() {
+		a.GoBack()
+	}
 }
 
 func (a *App) detailActions(c *ui.Context, absPath string) {

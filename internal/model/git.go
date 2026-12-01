@@ -295,28 +295,54 @@ func LoadGitFileDiff(worktreeDir string, file GitFileStatus) (content string, la
 	}
 
 	// Prefer diff against HEAD so both staged and unstaged edits are visible.
-	out, err := runGitReadOnly(worktreeDir, "diff", "--no-color", "HEAD", "--", file.Path)
-	if err != nil || strings.TrimSpace(out) == "" {
+	out, headErr := runGitReadOnly(worktreeDir, "diff", "--no-color", "HEAD", "--", file.Path)
+	if headErr != nil || strings.TrimSpace(out) == "" {
 		// Handle unborn HEAD or staged-only changes.
 		staged, _ := runGitReadOnly(worktreeDir, "diff", "--no-color", "--cached", "--", file.Path)
 		unstaged, _ := runGitReadOnly(worktreeDir, "diff", "--no-color", "--", file.Path)
 		out = strings.TrimSpace(staged + "\n" + unstaged)
-		if strings.TrimSpace(out) == "" && err != nil {
-			// Git could not build the diff (HEAD's copy is not stored locally) and
-			// nothing was fetched to replace it.
-			return "", "diff", GitDiffMeta{Unavailable: true}
-		}
+	}
+	if headErr != nil && headBlobMissing(worktreeDir, file.Path) {
+		// HEAD's copy is not stored locally and nothing fetched it, so any patch
+		// the fallback produced is only part of the change. Report the content as
+		// unavailable instead of presenting a partial diff as the whole edit.
+		return out, "diff", GitDiffMeta{Unavailable: true}
 	}
 	text, trunc := truncateText(out, maxDiffBytes)
 	return text, "diff", GitDiffMeta{Truncated: trunc}
 }
 
+// headBlobMissing reports whether HEAD has a commit but stores no readable copy of
+// path, as in a partial clone that never fetched the blob. Git's own failure text
+// is localized, so this asks the object store instead of matching the message. An
+// unborn HEAD is not a missing object: its staged and unstaged diffs are complete.
+func headBlobMissing(worktreeDir, path string) bool {
+	if path == "" {
+		return false
+	}
+	if _, err := runGitReadOnly(worktreeDir, "rev-parse", "--verify", "--quiet", "HEAD"); err != nil {
+		return false
+	}
+	_, err := runGitReadOnly(worktreeDir, "cat-file", "-e", "HEAD:"+path)
+	return err != nil
+}
+
+// runGitReadOnly runs Git without optional locks or lazy fetches, so inspecting a
+// managed Project never writes into it.
 func runGitReadOnly(dir string, args ...string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), gitCmdTimeout)
+	return runGitReadOnlyTimeout(dir, gitCmdTimeout, args...)
+}
+
+// runGitReadOnlyTimeout is runGitReadOnly with an explicit deadline, so a caller on
+// the polling path can bound a check far below the interactive timeout.
+func runGitReadOnlyTimeout(dir string, timeout time.Duration, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
-	fullArgs := make([]string, 0, len(args)+3)
-	fullArgs = append(fullArgs, "-C", dir, "--no-optional-locks")
+	fullArgs := make([]string, 0, len(args)+4)
+	// Path arguments name one literal file. Without this, a tracked file named
+	// "*.md" would be read as a glob and match every Markdown file.
+	fullArgs = append(fullArgs, "-C", dir, "--no-optional-locks", "--literal-pathspecs")
 	fullArgs = append(fullArgs, args...)
 
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
