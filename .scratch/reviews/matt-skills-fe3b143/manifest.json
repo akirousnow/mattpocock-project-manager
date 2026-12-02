@@ -1,0 +1,24 @@
+{
+  "upstream": "https://github.com/mattpocock/skills",
+  "upstream_sha": "fe3b143d813e0d9f0b22531e4e4c5f239745d643",
+  "local_head": "0154bdb6226ba990ef4ef89305015f26b75533fb",
+  "scope": "Current working tree including existing uncommitted Git viewer changes",
+  "application_sources_unchanged": true,
+  "sha256": {
+    "main.go": "0e8664edffd0decbc6894cd7f8eb9e32e5491b699042d94dfb1f20af790d9488",
+    "go.mod": "a31c3e2e7093019705055644280fd5d702e9c1b7c045132dd85735123476777e",
+    "go.sum": "af530a96473b4fe146e50a5ab76731cd6d89b3f75a6203ec4a76703549363e55",
+    "internal/config/config.go": "513ac4d751d77ace4a4f6b460c805b1d0bb06e710abafcb4bcaef13ead5cbf9b",
+    "internal/config/config_test.go": "cbc034da8ac11abc14a8f6f825bbfe17212318d6b955154898bb9b3d52c7eefb",
+    "internal/model/git.go": "2771f4993781eeec3a8ea9b1d45549d5169485272b61418f44083b69bc672408",
+    "internal/model/git_test.go": "96ae6c5f9e38577be4b6c567f1dfa88cdf8b5e1d9f30e48afad02edd54215965",
+    "internal/model/loader.go": "a6fcb5c507064a7da4d0b08ca353fc58d0660f145a74a1f06886e0adc7ce3b09",
+    "internal/model/loader_test.go": "2618c0aad3a103dd908edc4395d13030f41f932e36d172ba78f24b94a1734523",
+    "internal/model/model.go": "91fe4b762148a25fc01c890e71c2743b36f9e6bc22a4da3da0f382dea6b481fc",
+    "internal/model/parser.go": "230d46873448ea0b6be02a29eec00703fe5050c8c53be9228c5b802a48036e9b",
+    "internal/uiapp/git_view.go": "c9051ebdd54ae678d6af21e4687709712d03bb9572e138045a1c26390d35adca",
+    "internal/uiapp/state.go": "db2eef6155007b23a8835e2971e5dfa8a48c07508dc842ffe74496adf03e7672",
+    "internal/uiapp/view.go": "985629f9f0390ed851b1c3407255ce69b4270b1c9287d4c4424d0b877827d780",
+    "internal/uiapp/view_test.go": "ce5ddb4c315651d7838102c8c1ca364cb3e5b819301a635eee729bca7abd508f"
+  }
+}
