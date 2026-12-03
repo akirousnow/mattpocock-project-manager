@@ -1,17 +1,24 @@
 package main
 
 import (
+	_ "embed"
 	"fmt"
 	"log"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
+	updaternative "github.com/egoist/mygo/plugins/updater/native"
 	"github.com/egoist/mygo/ui"
 	"mattpocock-pm/internal/config"
 	"mattpocock-pm/internal/uiapp"
 )
+
+//go:embed assets/AppIcon.png
+var appIconPNG []byte
 
 func main() {
 	initialPath, showHelp, err := parseArgs(os.Args[1:])
@@ -26,6 +33,10 @@ func main() {
 
 	mygo.App.SetName("Matt Pocock PM")
 	mygo.Theme.SetSource(mygo.ThemeSystem)
+
+	// The update window is native UI, like the rest of the app.
+	mygo.Use(updaternative.New(updater.Options{Icon: appIconPNG}))
+	setAppMenu()
 
 	cfgPath, err := config.DefaultPath()
 	if err != nil {
@@ -74,6 +85,10 @@ func main() {
 	})
 
 	mygo.App.WhenReady(func() {
+		if err := mygo.App.Dock.SetIcon(appIconPNG); err != nil {
+			log.Printf("mattpocock-pm: dock icon: %v", err)
+		}
+
 		win = mygo.NewWindow(mygo.WindowOptions{
 			Title:           "Matt Pocock PM",
 			Width:           1240,
@@ -114,6 +129,32 @@ func main() {
 		log.Printf("mattpocock-pm: %v", err)
 		os.Exit(1)
 	}
+}
+
+// setAppMenu installs the macOS menu bar, which hosts "Check for Updates…"
+// in the application menu.
+func setAppMenu() {
+	if runtime.GOOS != "darwin" {
+		return
+	}
+	mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
+		{Role: mygo.RoleAppMenu, Submenu: []*mygo.MenuItem{
+			{Role: mygo.RoleAbout},
+			updater.MenuItem(),
+			mygo.Separator(),
+			{Role: mygo.RoleServices},
+			mygo.Separator(),
+			{Role: mygo.RoleHide},
+			{Role: mygo.RoleHideOthers},
+			{Role: mygo.RoleUnhide},
+			mygo.Separator(),
+			{Role: mygo.RoleQuit},
+		}},
+		{Role: mygo.RoleFileMenu},
+		{Role: mygo.RoleEditMenu},
+		{Role: mygo.RoleViewMenu},
+		{Role: mygo.RoleWindowMenu},
+	}))
 }
 
 func parseArgs(args []string) (initialPath string, showHelp bool, err error) {

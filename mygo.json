@@ -1,0 +1,13 @@
+{
+  "name": "Matt Pocock PM",
+  "slug": "mattpocock-pm",
+  "identifier": "com.akirousnow.mattpocockpm",
+  "version": "0.1.0",
+  "copyright": "© 2026 akirousnow",
+  "icon": "assets/AppIcon.png",
+  "out": "build",
+  "updates": {
+    "publicKey": "XKxeDdv0VJM2kWf8l8gHf5+gKq96hJjFMO1qO+NH/Dc=",
+    "github": "akirousnow/mattpocock-project-manager"
+  }
+}

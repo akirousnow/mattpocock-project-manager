@@ -317,8 +317,14 @@ func TestHeadlessGitWorktreesUI(t *testing.T) {
 		t.Fatalf("click linked worktree: %v", err)
 	}
 	tt.Frame()
-	if app.SelectedWorktreePath != wtDir {
-		t.Fatalf("expected selected worktree %q, got %q", wtDir, app.SelectedWorktreePath)
+	// git reports the resolved path, which differs from the temp dir on macOS
+	// where /var is a symlink to /private/var.
+	wantWtDir := wtDir
+	if resolved, err := filepath.EvalSymlinks(wtDir); err == nil {
+		wantWtDir = resolved
+	}
+	if app.SelectedWorktreePath != wantWtDir {
+		t.Fatalf("expected selected worktree %q, got %q", wantWtDir, app.SelectedWorktreePath)
 	}
 
 	if err := tt.Click("Status"); err != nil {
